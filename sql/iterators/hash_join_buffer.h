@@ -135,7 +135,7 @@ class HashJoinRowBuffer {
   // Initialize the HashJoinRowBuffer so it is ready to store rows. This
   // function can be called multiple times; subsequent calls will only clear the
   // buffer for existing rows.
-  bool Init();
+  bool Init(bool count_matches = false);
 
   /// Store the row that is currently lying in the tables record buffers.
   /// The hash map key is extracted from the join conditions that the row buffer
@@ -157,6 +157,8 @@ class HashJoinRowBuffer {
   bool empty() const { return size() == 0; }
 
   std::optional<LinkedImmutableString> find(Key key) const;
+  uint64_t count(Key key) const;
+  bool counting_matches() const { return m_count_matches; }
 
   std::optional<LinkedImmutableString> first_row() const;
 
@@ -193,6 +195,7 @@ class HashJoinRowBuffer {
 
   // The hash table where the rows are stored.
   std::unique_ptr<HashMap> m_hash_map;
+  bool m_count_matches{false};
 
   // A buffer we can use when we are constructing a join key from a join
   // condition. In order to avoid reallocating memory, the buffer never shrinks.

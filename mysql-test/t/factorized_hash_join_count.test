@@ -1,0 +1,63 @@
+--source include/not_hypergraph.inc
+
+CREATE TABLE left_input (k INT, v INT) ENGINE=InnoDB;
+CREATE TABLE right_input (k INT, v INT) ENGINE=InnoDB;
+INSERT INTO left_input VALUES (1,1), (1,NULL), (-2,1), (-2,3),
+                              (NULL,1), (9,3), (9,4);
+INSERT INTO right_input VALUES (1,2), (1,4), (-2,2), (-2,4),
+                               (NULL,2), (8,3), (8,4);
+
+SELECT COUNT(*) AS n FROM left_input l JOIN right_input r ON l.k = r.k;
+SELECT COUNT(*) AS n FROM left_input l JOIN right_input r ON l.k = r.k
+  LIMIT 10001;
+
+# Four probes match two build rows apiece. The hash join emits four weighted
+# records regardless of which table the optimizer chooses as the build side.
+let $plan = query_get_value(EXPLAIN ANALYZE FORMAT=TREE SELECT COUNT(*) FROM left_input l JOIN right_input r ON l.k = r.k LIMIT 10001, EXPLAIN, 1);
+let $fallback_plan = query_get_value(EXPLAIN ANALYZE FORMAT=TREE SELECT COUNT(l.v) FROM left_input l JOIN right_input r ON l.k = r.k, EXPLAIN, 1);
+--disable_query_log
+--eval SELECT '$plan' LIKE '%Inner hash join%rows=4 loops=1)%' AS counted_matches
+--eval SELECT '$fallback_plan' LIKE '%Inner hash join%rows=8 loops=1)%' AS ordinary_matches
+--enable_query_log
+
+# Residuals, other aggregates, grouping, NULL-safe equality, outer joins,
+# and offsets retain their regular execution.
+SELECT COUNT(*) AS n FROM left_input l JOIN right_input r
+  ON l.k = r.k AND l.v < r.v;
+SELECT COUNT(l.v) AS n, COUNT(DISTINCT l.k) AS distinct_keys, SUM(l.v) AS total
+  FROM left_input l JOIN right_input r ON l.k = r.k;
+SELECT l.k, COUNT(*) AS n FROM left_input l JOIN right_input r ON l.k = r.k
+  GROUP BY l.k ORDER BY l.k;
+SELECT COUNT(*) AS n FROM left_input l JOIN right_input r ON l.k <=> r.k;
+SELECT COUNT(*) AS n FROM left_input l LEFT JOIN right_input r ON l.k = r.k;
+SELECT COUNT(*) AS n FROM left_input l JOIN right_input r ON l.k = r.k
+  LIMIT 1 OFFSET 1;
+
+# Execute again after modifying inputs and changing isolation.
+PREPARE count_join FROM
+  'SELECT COUNT(*) AS n FROM left_input l JOIN right_input r ON l.k = r.k';
+EXECUTE count_join;
+INSERT INTO right_input VALUES (1,5);
+SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+EXECUTE count_join;
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+DELETE FROM right_input;
+EXECUTE count_join;
+DEALLOCATE PREPARE count_join;
+DROP TABLE left_input, right_input;
+
+# More distinct keys than the minimum in-memory hash buffer can hold.
+CREATE TABLE many_keys (k INT) ENGINE=InnoDB;
+SET @saved_join_buffer_size = @@join_buffer_size;
+SET @saved_cte_max_recursion_depth = @@cte_max_recursion_depth;
+SET SESSION join_buffer_size = 128;
+SET SESSION cte_max_recursion_depth = 3000;
+INSERT INTO many_keys
+  WITH RECURSIVE keys_cte AS
+    (SELECT 1 AS k UNION ALL SELECT k + 1 FROM keys_cte WHERE k < 2048)
+  SELECT k FROM keys_cte;
+INSERT INTO many_keys SELECT k FROM many_keys;
+SELECT COUNT(*) AS n FROM many_keys l JOIN many_keys r ON l.k = r.k;
+SET SESSION join_buffer_size = @saved_join_buffer_size;
+SET SESSION cte_max_recursion_depth = @saved_cte_max_recursion_depth;
+DROP TABLE many_keys;

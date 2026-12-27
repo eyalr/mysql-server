@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -104,6 +105,13 @@ namespace hash_join_buffer {
 
 namespace {
 
+// A buffer uses the same representation for every value until its next Init().
+// The inline counter occupies the row pointer's slot on 64-bit platforms.
+union HashJoinValue {
+  LinkedImmutableString row;
+  uint64_t count;
+};
+
 class KeyEquals {
  public:
   // This is a marker from C++17 that signals to the container that
@@ -152,12 +160,12 @@ class KeyHasher {
 // library.
 class HashJoinRowBuffer::HashMap
     : public ankerl::unordered_dense::segmented_map<ImmutableStringWithLength,
-                                                    LinkedImmutableString,
+                                                    HashJoinValue,
                                                     KeyHasher, KeyEquals> {
  public:
   // Inherit the constructors from the base class.
   using ankerl::unordered_dense::segmented_map<ImmutableStringWithLength,
-                                               LinkedImmutableString, KeyHasher,
+                                               HashJoinValue, KeyHasher,
                                                KeyEquals>::segmented_map;
 };
 
@@ -201,7 +209,7 @@ HashJoinRowBuffer::HashJoinRowBuffer(
 // forward declare types of member variables (m_hash_map in particular).
 HashJoinRowBuffer::~HashJoinRowBuffer() = default;
 
-bool HashJoinRowBuffer::Init() {
+bool HashJoinRowBuffer::Init(bool count_matches) {
   if (m_hash_map != nullptr) {
     // Reset the unique_ptr, so that the hash map destructors are called before
     // clearing the MEM_ROOT.
@@ -228,6 +236,7 @@ bool HashJoinRowBuffer::Init() {
   }
 
   m_last_row_stored = LinkedImmutableString{nullptr};
+  m_count_matches = count_matches;
   return false;
 }
 
@@ -284,19 +293,22 @@ StoreRowResult HashJoinRowBuffer::StoreRow(THD *thd,
     }
     key = ImmutableStringWithLength::Encode(m_buffer.ptr(), m_buffer.length(),
                                             &ptr);
-    // Keep bytes_to_commit == 0; the value is already committed.
+    // Keep bytes_to_commit == 0; the key is already committed. A counted
+    // buffer has no row payload allocation to signal memory exhaustion.
+    info.m_full = m_count_matches;
   }
 
   std::pair<HashMap::iterator, bool> key_it_and_inserted;
   try {
-    key_it_and_inserted =
-        m_hash_map->emplace(key, LinkedImmutableString{nullptr});
+    const HashJoinValue initial =
+        m_count_matches ? HashJoinValue{.count = 0}
+                        : HashJoinValue{.row = LinkedImmutableString{nullptr}};
+    key_it_and_inserted = m_hash_map->emplace(key, initial);
   } catch (const std::overflow_error &) {
     // This can only happen if the hash function is extremely bad
     // (should never happen in practice).
     return StoreRowResult::FATAL_ERROR;
   }
-  LinkedImmutableString next_ptr{nullptr};
   if (key_it_and_inserted.second) {
     // We inserted an element, so the hash table may have grown.
     // Update the capacity available for the MEM_ROOT; our total may
@@ -316,19 +328,23 @@ StoreRowResult HashJoinRowBuffer::StoreRow(THD *thd,
 
     // We need to keep this key.
     m_mem_root.RawCommit(bytes_to_commit);
-  } else {
-    if (reject_duplicate_keys) {
-      return StoreRowResult::ROW_STORED;
-    }
-    // We already have another element with the same key, so our insert
-    // failed, Put the new value in the hash bucket, but keep track of
-    // what the old one was; it will be our “next” pointer.
-    next_ptr = key_it_and_inserted.first->second;
   }
 
-  // Save the contents of all columns marked for reading.
-  m_last_row_stored = key_it_and_inserted.first->second =
-      StoreLinkedImmutableStringFromTableBuffers(next_ptr, &info);
+  HashJoinValue &value = key_it_and_inserted.first->second;
+  if (m_count_matches) {
+    assert(!reject_duplicate_keys);
+    // Saturation preserves the aggregate's overflow test for any matching
+    // probe row, even if a key's build multiplicity itself exceeds uint64_t.
+    if (value.count != std::numeric_limits<uint64_t>::max()) ++value.count;
+    return info.m_full ? StoreRowResult::BUFFER_FULL : StoreRowResult::ROW_STORED;
+  }
+  if (!key_it_and_inserted.second && reject_duplicate_keys) {
+    return StoreRowResult::ROW_STORED;
+  }
+
+  // Save the columns marked for reading and link to the previous row, if any.
+  m_last_row_stored = value.row =
+      StoreLinkedImmutableStringFromTableBuffers(value.row, &info);
   if (m_last_row_stored == nullptr) {
     return StoreRowResult::FATAL_ERROR;
   } else if (info.m_full) {
@@ -341,14 +357,22 @@ StoreRowResult HashJoinRowBuffer::StoreRow(THD *thd,
 size_t HashJoinRowBuffer::size() const { return m_hash_map->size(); }
 
 std::optional<LinkedImmutableString> HashJoinRowBuffer::find(Key key) const {
+  assert(!m_count_matches);
   const auto it = m_hash_map->find(key);
   if (it == m_hash_map->end()) return {};
-  return it->second;
+  return it->second.row;
+}
+
+uint64_t HashJoinRowBuffer::count(Key key) const {
+  assert(m_count_matches);
+  const auto it = m_hash_map->find(key);
+  return it == m_hash_map->end() ? 0 : it->second.count;
 }
 
 std::optional<LinkedImmutableString> HashJoinRowBuffer::first_row() const {
+  assert(!m_count_matches);
   if (m_hash_map->empty()) return {};
-  return m_hash_map->begin()->second;
+  return m_hash_map->begin()->second.row;
 }
 
 }  // namespace hash_join_buffer

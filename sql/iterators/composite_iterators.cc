@@ -223,6 +223,41 @@ int LimitOffsetIterator::DoRead() {
   return result;
 }
 
+CountedHashJoinAggregateIterator::CountedHashJoinAggregateIterator(
+    THD *thd, unique_ptr_destroy_only<RowIterator> source, Item_sum_count *count)
+    : RowIterator(thd),
+      m_source(std::move(source)),
+      m_hash_join(down_cast<HashJoinIterator *>(m_source->real_iterator())),
+      m_count(count) {}
+
+bool CountedHashJoinAggregateIterator::DoInit() {
+  m_done = false;
+  // These session properties can change between executions of a statement.
+  m_hash_join->SetCountMatches(thd()->tx_isolation != ISO_SERIALIZABLE &&
+                              !thd()->locked_tables_mode);
+  return m_source->Init();
+}
+
+int CountedHashJoinAggregateIterator::DoRead() {
+  if (m_done) return -1;
+  uint64_t total = 0;
+  int result;
+  while ((result = m_source->Read()) == 0) {
+    const uint64_t matches = m_hash_join->MatchCount();
+    if (matches > static_cast<uint64_t>(LLONG_MAX) - total) {
+      my_error(ER_DATA_OUT_OF_RANGE, MYF(0), "BIGINT", "count(*)");
+      return 1;
+    }
+    total += matches;
+  }
+  if (result != -1) return result;
+  // As with an unqualified count, this computes the sole result at execution.
+  // Item_sum::cleanup() resets the const flag before another execution.
+  m_count->make_const(static_cast<longlong>(total));
+  m_done = true;
+  return 0;
+}
+
 AggregateIterator::AggregateIterator(
     THD *thd, unique_ptr_destroy_only<RowIterator> source, JOIN *join,
     TableCollection tables, std::span<AccessPath *> single_row_index_lookups,

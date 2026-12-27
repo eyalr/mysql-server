@@ -653,6 +653,101 @@ void SetupJobsForChildren(MEM_ROOT *mem_root, AccessPath *outer,
   todo->push_back({outer, join, false, &job->children[0], {}});
 }
 
+bool IsPlainInnoDBScan(const AccessPath *path) {
+  if (path->type != AccessPath::TABLE_SCAN) return false;
+  const TABLE *table = path->table_scan().table;
+  const Table_ref *table_ref = table->pos_in_table_list;
+  if (table_ref == nullptr || !table_ref->is_base_table() ||
+      table_ref->referencing_view != nullptr ||
+      table->s->tmp_table != NO_TMP_TABLE ||
+      table->s->db_type()->db_type != DB_TYPE_INNODB) {
+    return false;
+  }
+  const auto lock = table_ref->lock_descriptor().type;
+  return lock == TL_READ_DEFAULT || lock == TL_READ ||
+         lock == TL_READ_HIGH_PRIORITY;
+}
+
+// Only allow exact, warning-free key extraction. The hash join drops NULL
+// keys for ordinary equality, and the retained bytes encode the full value.
+bool IsExactIntegerEquality(Item_eq_base *equality) {
+  if (equality->functype() != Item_func::EQ_FUNC ||
+      equality->compare_type() != INT_RESULT) {
+    return false;
+  }
+  const Item *left = equality->arguments()[0];
+  const Item *right = equality->arguments()[1];
+  if (left->type() != Item::FIELD_ITEM || right->type() != Item::FIELD_ITEM ||
+      left->data_type() != right->data_type() ||
+      left->unsigned_flag != right->unsigned_flag ||
+      down_cast<const Item_field *>(left)->field->is_gcol() ||
+      down_cast<const Item_field *>(right)->field->is_gcol()) {
+    return false;
+  }
+  switch (left->data_type()) {
+    case MYSQL_TYPE_TINY:
+    case MYSQL_TYPE_SHORT:
+    case MYSQL_TYPE_INT24:
+    case MYSQL_TYPE_LONG:
+    case MYSQL_TYPE_LONGLONG:
+      return true;
+    default:
+      return false;
+  }
+}
+
+Item_sum_count *CountedHashJoinAggregate(const THD *thd, JOIN *join,
+                                       const AccessPath *path) {
+  const auto &aggregate = path->aggregate();
+  if (aggregate.child->type != AccessPath::HASH_JOIN ||
+      aggregate.olap != UNSPECIFIED_OLAP_TYPE || join == nullptr ||
+      !join->implicit_grouping || join->group_optimized_away ||
+      join->tmp_table_param.precomputed_group_by ||
+      thd->lex->sql_command != SQLCOM_SELECT) {
+    return nullptr;
+  }
+
+  Query_block *qb = join->query_block;
+  const Query_expression *unit = join->query_expression();
+  // A positive LIMIT without an offset leaves the single aggregate row
+  // unchanged. In particular it does not limit the hash join's input.
+  if (qb->outer_query_block() != nullptr ||
+      unit->is_set_operation() || unit->select_limit_cnt == 0 ||
+      unit->offset_limit_cnt != 0 || !qb->is_implicitly_grouped() ||
+      qb->is_distinct() || qb->having_cond() != nullptr || qb->is_ordered() ||
+      qb->has_windows() ||
+      (qb->active_options() & OPTION_FOUND_ROWS)) {
+    return nullptr;
+  }
+
+  const auto &hash_join = aggregate.child->hash_join();
+  const RelationalExpression *expr = hash_join.join_predicate->expr;
+  if (expr->type != RelationalExpression::INNER_JOIN ||
+      hash_join.rewrite_semi_to_inner || hash_join.store_rowids ||
+      !expr->join_conditions.empty() || expr->equijoin_conditions.size() != 1 ||
+      !IsPlainInnoDBScan(hash_join.inner) || !IsPlainInnoDBScan(hash_join.outer) ||
+      !IsExactIntegerEquality(expr->equijoin_conditions[0])) {
+    return nullptr;
+  }
+
+  const auto &fields = *qb->get_fields_list();
+  if (fields.size() != 1 || fields.front()->hidden ||
+      fields.front()->type() != Item::SUM_FUNC_ITEM) {
+    return nullptr;
+  }
+  auto *aggregate_item = down_cast<Item_sum *>(fields.front());
+  if (aggregate_item->sum_func() != Item_sum::COUNT_FUNC ||
+      aggregate_item->aggr_query_block != qb || aggregate_item->has_wf() ||
+      join->sum_funcs == nullptr || join->sum_funcs[0] != aggregate_item ||
+      join->sum_funcs[1] != nullptr || aggregate_item->argument_count() != 1) {
+    return nullptr;
+  }
+  // COUNT(*) is parsed as COUNT(0).
+  Item *arg = aggregate_item->get_arg(0);
+  if (arg->type() != Item::INT_ITEM || arg->val_int() != 0) return nullptr;
+  return down_cast<Item_sum_count *>(aggregate_item);
+}
+
 }  // namespace
 
 const Mem_root_array<Item *> *GetExtraHashJoinConditions(
@@ -1218,6 +1313,11 @@ unique_ptr_destroy_only<RowIterator> CreateIteratorFromAccessPath(
           SetupJobsForChildren(mem_root, param.child, join,
                                eligible_for_batch_mode, &job, &todo);
           continue;
+        }
+        if (Item_sum_count *count = CountedHashJoinAggregate(thd, join, path)) {
+          iterator = NewIterator<CountedHashJoinAggregateIterator>(
+              thd, mem_root, std::move(job.children[0]), count);
+          break;
         }
         Prealloced_array<TABLE *, 4> tables =
             GetUsedTables(param.child, /*include_pruned_tables=*/true);

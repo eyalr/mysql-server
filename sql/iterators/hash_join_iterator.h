@@ -355,6 +355,11 @@ class HashJoinIterator final : public RowIterator {
 
   int ChunkCount() { return m_chunk_files_on_disk.size(); }
 
+  // An eligible aggregate can consume one row per matching probe key and
+  // buffer, weighted by the number of matching build rows in that buffer.
+  void SetCountMatches(bool enabled);
+  uint64_t MatchCount() const { return m_count_matches ? m_match_count : 1; }
+
  private:
   bool DoInit() override;
 
@@ -442,7 +447,7 @@ class HashJoinIterator final : public RowIterator {
   /// times.
   ///
   /// @retval true in case of errors.
-  bool WriteProbeRowToDiskIfApplicable();
+  bool WriteProbeRowToDiskIfApplicable(bool found_match);
 
   /// @retval true if the last joined row passes all of the extra conditions.
   bool JoinedRowPassesExtraConditions() const;
@@ -534,6 +539,8 @@ class HashJoinIterator final : public RowIterator {
   // for LinkedImmutableString), so this allows iterating through the rows
   // until the end.
   LinkedImmutableString m_current_row{nullptr};
+  bool m_count_matches{false};
+  uint64_t m_match_count{0};
 
   // These structures holds the tables and columns that are needed for the hash
   // join. Rows/columns that are not needed are filtered out in the constructor.

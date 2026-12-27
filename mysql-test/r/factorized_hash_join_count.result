@@ -1,0 +1,72 @@
+CREATE TABLE left_input (k INT, v INT) ENGINE=InnoDB;
+CREATE TABLE right_input (k INT, v INT) ENGINE=InnoDB;
+INSERT INTO left_input VALUES (1,1), (1,NULL), (-2,1), (-2,3),
+(NULL,1), (9,3), (9,4);
+INSERT INTO right_input VALUES (1,2), (1,4), (-2,2), (-2,4),
+(NULL,2), (8,3), (8,4);
+SELECT COUNT(*) AS n FROM left_input l JOIN right_input r ON l.k = r.k;
+n
+8
+SELECT COUNT(*) AS n FROM left_input l JOIN right_input r ON l.k = r.k
+LIMIT 10001;
+n
+8
+counted_matches
+1
+ordinary_matches
+1
+SELECT COUNT(*) AS n FROM left_input l JOIN right_input r
+ON l.k = r.k AND l.v < r.v;
+n
+5
+SELECT COUNT(l.v) AS n, COUNT(DISTINCT l.k) AS distinct_keys, SUM(l.v) AS total
+FROM left_input l JOIN right_input r ON l.k = r.k;
+n	distinct_keys	total
+6	2	10
+SELECT l.k, COUNT(*) AS n FROM left_input l JOIN right_input r ON l.k = r.k
+GROUP BY l.k ORDER BY l.k;
+k	n
+-2	4
+1	4
+SELECT COUNT(*) AS n FROM left_input l JOIN right_input r ON l.k <=> r.k;
+n
+9
+SELECT COUNT(*) AS n FROM left_input l LEFT JOIN right_input r ON l.k = r.k;
+n
+11
+SELECT COUNT(*) AS n FROM left_input l JOIN right_input r ON l.k = r.k
+LIMIT 1 OFFSET 1;
+n
+PREPARE count_join FROM
+'SELECT COUNT(*) AS n FROM left_input l JOIN right_input r ON l.k = r.k';
+EXECUTE count_join;
+n
+8
+INSERT INTO right_input VALUES (1,5);
+SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+EXECUTE count_join;
+n
+10
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+DELETE FROM right_input;
+EXECUTE count_join;
+n
+0
+DEALLOCATE PREPARE count_join;
+DROP TABLE left_input, right_input;
+CREATE TABLE many_keys (k INT) ENGINE=InnoDB;
+SET @saved_join_buffer_size = @@join_buffer_size;
+SET @saved_cte_max_recursion_depth = @@cte_max_recursion_depth;
+SET SESSION join_buffer_size = 128;
+SET SESSION cte_max_recursion_depth = 3000;
+INSERT INTO many_keys
+WITH RECURSIVE keys_cte AS
+(SELECT 1 AS k UNION ALL SELECT k + 1 FROM keys_cte WHERE k < 2048)
+SELECT k FROM keys_cte;
+INSERT INTO many_keys SELECT k FROM many_keys;
+SELECT COUNT(*) AS n FROM many_keys l JOIN many_keys r ON l.k = r.k;
+n
+8192
+SET SESSION join_buffer_size = @saved_join_buffer_size;
+SET SESSION cte_max_recursion_depth = @saved_cte_max_recursion_depth;
+DROP TABLE many_keys;

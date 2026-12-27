@@ -63,7 +63,9 @@
 
 class Cached_item;
 class FollowTailIterator;
+class HashJoinIterator;
 class Item;
+class Item_sum_count;
 class JOIN;
 class KEY;
 struct MaterializePathParameters;
@@ -313,6 +315,32 @@ class AggregateIterator final : public RowIterator {
   int m_output_slice = -1;
 
   void SetRollupLevel(int level);
+};
+
+/// Computes a scalar COUNT(*) from a hash join that can return match counts
+/// in place of joined rows.
+class CountedHashJoinAggregateIterator final : public RowIterator {
+ public:
+  CountedHashJoinAggregateIterator(THD *thd,
+                                  unique_ptr_destroy_only<RowIterator> source,
+                                  Item_sum_count *count);
+
+  void SetNullRowFlag(bool is_null_row) override {
+    m_source->SetNullRowFlag(is_null_row);
+  }
+  void EndPSIBatchModeIfStarted() override {
+    m_source->EndPSIBatchModeIfStarted();
+  }
+  void UnlockRow() override {}
+
+ private:
+  bool DoInit() override;
+  int DoRead() override;
+
+  const unique_ptr_destroy_only<RowIterator> m_source;
+  HashJoinIterator *const m_hash_join;
+  Item_sum_count *const m_count;
+  bool m_done{false};
 };
 
 /**

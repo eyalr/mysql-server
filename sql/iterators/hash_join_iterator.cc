@@ -117,8 +117,15 @@ HashJoinIterator::HashJoinIterator(
   }
 }
 
+void HashJoinIterator::SetCountMatches(bool enabled) {
+  assert(!enabled ||
+         (m_join_type == JoinType::INNER && m_extra_condition == nullptr &&
+          !m_join_conditions.empty()));
+  m_count_matches = enabled;
+}
+
 bool HashJoinIterator::InitRowBuffer() {
-  if (m_row_buffer.Init()) {
+  if (m_row_buffer.Init(m_count_matches)) {
     assert(thd()->is_error());  // my_error should have been called.
     return true;
   }
@@ -229,6 +236,7 @@ bool HashJoinIterator::DoInit() {
   // Note that this only ever happens in the hypergraph optimizer; see comments
   // in CreateIteratorFromAccessPath().
   if (m_row_buffer.Initialized() &&
+      m_row_buffer.counting_matches() == m_count_matches &&
       (m_hash_join_type == HashJoinType::IN_MEMORY ||
        (m_hash_join_type == HashJoinType::SPILL_TO_DISK &&
         m_chunk_files_on_disk.empty())) &&
@@ -953,15 +961,17 @@ void HashJoinIterator::LookupProbeRowInHashTable() {
   hash_join_buffer::Key key{m_temporary_row_and_join_key_buffer.ptr(),
                             m_temporary_row_and_join_key_buffer.length()};
 
-  m_current_row =
-      m_row_buffer.find(key).value_or(LinkedImmutableString{nullptr});
+  if (m_count_matches) {
+    m_match_count = m_row_buffer.count(key);
+  } else {
+    m_current_row =
+        m_row_buffer.find(key).value_or(LinkedImmutableString{nullptr});
+  }
 
   m_state = State::READING_FIRST_ROW_FROM_HASH_TABLE;
 }
 
 int HashJoinIterator::ReadJoinedRow() {
-  DBUG_EXECUTE_IF("kill_query_in_hash_join_iterator",
-                  thd()->killed = THD::KILL_QUERY;);
   if (m_current_row == nullptr) {
     // Signal that we have reached the end of hash table entries. Let the caller
     // determine which state we end up in.
@@ -974,7 +984,7 @@ int HashJoinIterator::ReadJoinedRow() {
   return 0;
 }
 
-bool HashJoinIterator::WriteProbeRowToDiskIfApplicable() {
+bool HashJoinIterator::WriteProbeRowToDiskIfApplicable(bool found_match) {
   // If we are spilling to disk, we need to match the row against rows from
   // the build input that are written out to chunk files. So we need to write
   // the probe row to chunk files as well. Semijoin/antijoin has an exception to
@@ -983,8 +993,6 @@ bool HashJoinIterator::WriteProbeRowToDiskIfApplicable() {
   // to disk, since the probe/left input should return NULL-complemented rows
   // even if the join condition contains SQL NULL.
   if (m_state == State::READING_FIRST_ROW_FROM_HASH_TABLE) {
-    const bool found_match = m_current_row != nullptr;
-
     if ((m_join_type == JoinType::INNER || m_join_type == JoinType::OUTER) ||
         !found_match) {
       if (on_disk_hash_join() && m_current_chunk == -1) {
@@ -1028,6 +1036,23 @@ bool HashJoinIterator::JoinedRowPassesExtraConditions() const {
 }
 
 int HashJoinIterator::ReadNextJoinedRowFromHashTable() {
+  DBUG_EXECUTE_IF("kill_query_in_hash_join_iterator",
+                  thd()->killed = THD::KILL_QUERY;);
+  if (m_count_matches) {
+    assert(m_state == State::READING_FIRST_ROW_FROM_HASH_TABLE);
+    if (thd()->is_error()) return 1;
+    if (thd()->killed) {
+      thd()->send_kill_message();
+      return 1;
+    }
+    const bool found_match = m_match_count != 0;
+    if (WriteProbeRowToDiskIfApplicable(found_match)) return 1;
+    // The full multiplicity for this probe row in the current buffer has
+    // been reported. A later spilled partition may contribute more matches.
+    SetReadingProbeRowState();
+    return found_match ? 0 : -1;
+  }
+
   int res;
   bool passes_extra_conditions = false;
   do {
@@ -1067,7 +1092,7 @@ int HashJoinIterator::ReadNextJoinedRowFromHashTable() {
   //   we have degraded into on-disk hash join).
   // Semijoin and antijoin: Write out rows that do not have any matching row in
   //   the hash table.
-  if (WriteProbeRowToDiskIfApplicable()) {
+  if (WriteProbeRowToDiskIfApplicable(m_current_row != nullptr)) {
     return 1;
   }
 
