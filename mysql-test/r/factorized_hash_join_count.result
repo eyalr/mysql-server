@@ -15,6 +15,12 @@ counted_matches
 1
 ordinary_matches
 1
+planned_weighted_json
+1
+actual_weighted_json
+1
+locked_tables_fallback
+1
 SELECT COUNT(*) AS n FROM left_input l JOIN right_input r
 ON l.k = r.k AND l.v < r.v;
 n
@@ -47,6 +53,10 @@ SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 EXECUTE count_join;
 n
 10
+serializable_tree_fallback
+1
+serializable_json_fallback
+1
 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
 DELETE FROM right_input;
 EXECUTE count_join;
@@ -64,9 +74,12 @@ WITH RECURSIVE keys_cte AS
 (SELECT 1 AS k UNION ALL SELECT k + 1 FROM keys_cte WHERE k < 2048)
 SELECT k FROM keys_cte;
 INSERT INTO many_keys SELECT k FROM many_keys;
+INSERT INTO many_keys SELECT 3000 FROM many_keys LIMIT 64;
 SELECT COUNT(*) AS n FROM many_keys l JOIN many_keys r ON l.k = r.k;
 n
-8192
+12288
+spill_weighted_json
+1
 SET SESSION join_buffer_size = @saved_join_buffer_size;
 SET SESSION cte_max_recursion_depth = @saved_cte_max_recursion_depth;
 DROP TABLE many_keys;

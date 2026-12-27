@@ -1,4 +1,5 @@
 --source include/not_hypergraph.inc
+--source include/no_cursor_protocol.inc
 
 CREATE TABLE left_input (k INT, v INT) ENGINE=InnoDB;
 CREATE TABLE right_input (k INT, v INT) ENGINE=InnoDB;
@@ -16,8 +17,34 @@ SELECT COUNT(*) AS n FROM left_input l JOIN right_input r ON l.k = r.k
 let $plan = query_get_value(EXPLAIN ANALYZE FORMAT=TREE SELECT COUNT(*) FROM left_input l JOIN right_input r ON l.k = r.k LIMIT 10001, EXPLAIN, 1);
 let $fallback_plan = query_get_value(EXPLAIN ANALYZE FORMAT=TREE SELECT COUNT(l.v) FROM left_input l JOIN right_input r ON l.k = r.k, EXPLAIN, 1);
 --disable_query_log
---eval SELECT '$plan' LIKE '%Inner hash join%rows=4 loops=1)%' AS counted_matches
---eval SELECT '$fallback_plan' LIKE '%Inner hash join%rows=8 loops=1)%' AS ordinary_matches
+--eval SELECT REGEXP_LIKE('$plan', '^[[:blank:]]*-> Weighted aggregate: count[(]0[)]', 'm') AND REGEXP_LIKE('$plan', '^[[:blank:]]*-> Counted inner hash join .*estimated_join_matches=.*weighted_rows=4 loops=1 total_join_matches=8[)]$', 'm') AS counted_matches
+--eval SELECT REGEXP_LIKE('$fallback_plan', '^[[:blank:]]*-> Inner hash join .* rows=8 loops=1[)]$', 'm') AS ordinary_matches
+
+SET @saved_explain_json_format_version = @@explain_json_format_version;
+SET SESSION explain_json_format_version = 2;
+EXPLAIN FORMAT=JSON INTO @counted_plan
+  SELECT COUNT(*) FROM left_input l JOIN right_input r ON l.k = r.k;
+SELECT COALESCE(
+    JSON_UNQUOTE(JSON_EXTRACT(@counted_plan, '$.query_plan.aggregate_mode')) = 'weighted_count'
+    AND JSON_UNQUOTE(JSON_EXTRACT(@counted_plan, '$.query_plan.inputs[0].join_output')) = 'weighted_rows'
+    AND JSON_UNQUOTE(JSON_EXTRACT(@counted_plan, '$.query_plan.inputs[0].estimated_rows_kind')) = 'logical_join_matches'
+    AND JSON_CONTAINS_PATH(@counted_plan, 'one', '$.query_plan.inputs[0].estimated_rows')
+    AND NOT JSON_CONTAINS_PATH(@counted_plan, 'one', '$.query_plan.inputs[0].actual_rows'), 0)
+    AS planned_weighted_json;
+EXPLAIN ANALYZE FORMAT=JSON INTO @counted_plan
+  SELECT COUNT(*) FROM left_input l JOIN right_input r ON l.k = r.k;
+SELECT COALESCE(
+    JSON_UNQUOTE(JSON_EXTRACT(@counted_plan, '$.query_plan.inputs[0].join_output')) = 'weighted_rows'
+    AND JSON_EXTRACT(@counted_plan, '$.query_plan.inputs[0].actual_rows') = 4
+    AND JSON_EXTRACT(@counted_plan, '$.query_plan.inputs[0].actual_total_join_matches') = 8, 0)
+    AS actual_weighted_json;
+
+LOCK TABLES left_input AS l READ, right_input AS r READ;
+EXPLAIN FORMAT=JSON INTO @counted_plan
+  SELECT COUNT(*) FROM left_input l JOIN right_input r ON l.k = r.k;
+SELECT NOT JSON_CONTAINS_PATH(@counted_plan, 'one', '$.query_plan.aggregate_mode')
+  AS locked_tables_fallback;
+UNLOCK TABLES;
 --enable_query_log
 
 # Residuals, other aggregates, grouping, NULL-safe equality, outer joins,
@@ -40,6 +67,16 @@ EXECUTE count_join;
 INSERT INTO right_input VALUES (1,5);
 SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 EXECUTE count_join;
+let $serializable_plan = query_get_value(EXPLAIN ANALYZE FORMAT=TREE SELECT COUNT(*) FROM left_input l JOIN right_input r ON l.k = r.k, EXPLAIN, 1);
+--disable_query_log
+--eval SELECT REGEXP_LIKE('$serializable_plan', '^[[:blank:]]*-> Inner hash join .* rows=10 loops=1[)]$', 'm') AS serializable_tree_fallback
+EXPLAIN ANALYZE FORMAT=JSON INTO @counted_plan
+  SELECT COUNT(*) FROM left_input l JOIN right_input r ON l.k = r.k;
+SELECT COALESCE(
+    NOT JSON_CONTAINS_PATH(@counted_plan, 'one', '$.query_plan.aggregate_mode', '$.query_plan.inputs[0].join_output')
+    AND JSON_EXTRACT(@counted_plan, '$.query_plan.inputs[0].actual_rows') = 10, 0)
+    AS serializable_json_fallback;
+--enable_query_log
 SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
 DELETE FROM right_input;
 EXECUTE count_join;
@@ -57,7 +94,21 @@ INSERT INTO many_keys
     (SELECT 1 AS k UNION ALL SELECT k + 1 FROM keys_cte WHERE k < 2048)
   SELECT k FROM keys_cte;
 INSERT INTO many_keys SELECT k FROM many_keys;
+# The contiguous duplicate run falls after the initial buffer and can be
+# counted even if all the earlier repeated keys land in separate refills.
+INSERT INTO many_keys SELECT 3000 FROM many_keys LIMIT 64;
 SELECT COUNT(*) AS n FROM many_keys l JOIN many_keys r ON l.k = r.k;
+--disable_query_log
+EXPLAIN ANALYZE FORMAT=JSON INTO @counted_plan
+  SELECT COUNT(*) FROM many_keys l JOIN many_keys r ON l.k = r.k;
+SELECT COALESCE(
+    JSON_UNQUOTE(JSON_EXTRACT(@counted_plan, '$.query_plan.inputs[0].join_output')) = 'weighted_rows'
+    AND CAST(JSON_UNQUOTE(JSON_EXTRACT(@counted_plan, '$.query_plan.inputs[0].actual_rows'))
+             AS DOUBLE) BETWEEN 1 AND 12287
+    AND JSON_EXTRACT(@counted_plan, '$.query_plan.inputs[0].actual_total_join_matches') = 12288, 0)
+    AS spill_weighted_json;
+SET SESSION explain_json_format_version = @saved_explain_json_format_version;
+--enable_query_log
 SET SESSION join_buffer_size = @saved_join_buffer_size;
 SET SESSION cte_max_recursion_depth = @saved_cte_max_recursion_depth;
 DROP TABLE many_keys;

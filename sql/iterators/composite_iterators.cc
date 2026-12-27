@@ -67,6 +67,7 @@
 #include "sql/iterators/hash_join_iterator.h"
 #include "sql/iterators/timing_iterator.h"
 #include "sql/join_optimizer/access_path.h"
+#include "sql/join_optimizer/counted_hash_join.h"
 #include "sql/join_optimizer/materialize_path_parameters.h"
 #include "sql/key.h"
 #include "sql/opt_trace.h"
@@ -224,17 +225,22 @@ int LimitOffsetIterator::DoRead() {
 }
 
 CountedHashJoinAggregateIterator::CountedHashJoinAggregateIterator(
-    THD *thd, unique_ptr_destroy_only<RowIterator> source, Item_sum_count *count)
+    THD *thd, unique_ptr_destroy_only<RowIterator> source,
+    Item_sum_count *count)
     : RowIterator(thd),
       m_source(std::move(source)),
       m_hash_join(down_cast<HashJoinIterator *>(m_source->real_iterator())),
       m_count(count) {}
 
+bool CountedHashJoinAllowed(const THD *thd) {
+  return thd->tx_isolation != ISO_SERIALIZABLE && !thd->locked_tables_mode;
+}
+
 bool CountedHashJoinAggregateIterator::DoInit() {
   m_done = false;
   // These session properties can change between executions of a statement.
-  m_hash_join->SetCountMatches(thd()->tx_isolation != ISO_SERIALIZABLE &&
-                              !thd()->locked_tables_mode);
+  m_counted = CountedHashJoinAllowed(thd());
+  m_hash_join->SetCountMatches(m_counted);
   return m_source->Init();
 }
 
@@ -254,6 +260,7 @@ int CountedHashJoinAggregateIterator::DoRead() {
   // As with an unqualified count, this computes the sole result at execution.
   // Item_sum::cleanup() resets the const flag before another execution.
   m_count->make_const(static_cast<longlong>(total));
+  m_join_matches = total;
   m_done = true;
   return 0;
 }

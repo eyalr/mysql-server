@@ -44,6 +44,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -322,8 +323,8 @@ class AggregateIterator final : public RowIterator {
 class CountedHashJoinAggregateIterator final : public RowIterator {
  public:
   CountedHashJoinAggregateIterator(THD *thd,
-                                  unique_ptr_destroy_only<RowIterator> source,
-                                  Item_sum_count *count);
+                                   unique_ptr_destroy_only<RowIterator> source,
+                                   Item_sum_count *count);
 
   void SetNullRowFlag(bool is_null_row) override {
     m_source->SetNullRowFlag(is_null_row);
@@ -333,6 +334,13 @@ class CountedHashJoinAggregateIterator final : public RowIterator {
   }
   void UnlockRow() override {}
 
+  bool used_weighted_rows() const { return num_init_calls() == 1 && m_counted; }
+  std::optional<uint64_t> actual_join_matches() const {
+    return used_weighted_rows() && m_done
+               ? std::optional<uint64_t>{m_join_matches}
+               : std::nullopt;
+  }
+
  private:
   bool DoInit() override;
   int DoRead() override;
@@ -341,6 +349,8 @@ class CountedHashJoinAggregateIterator final : public RowIterator {
   HashJoinIterator *const m_hash_join;
   Item_sum_count *const m_count;
   bool m_done{false};
+  bool m_counted{false};
+  uint64_t m_join_matches{0};
 };
 
 /**

@@ -159,9 +159,8 @@ class KeyHasher {
 // files that include directly or indirectly headers from the third-party
 // library.
 class HashJoinRowBuffer::HashMap
-    : public ankerl::unordered_dense::segmented_map<ImmutableStringWithLength,
-                                                    HashJoinValue,
-                                                    KeyHasher, KeyEquals> {
+    : public ankerl::unordered_dense::segmented_map<
+          ImmutableStringWithLength, HashJoinValue, KeyHasher, KeyEquals> {
  public:
   // Inherit the constructors from the base class.
   using ankerl::unordered_dense::segmented_map<ImmutableStringWithLength,
@@ -336,7 +335,8 @@ StoreRowResult HashJoinRowBuffer::StoreRow(THD *thd,
     // Saturation preserves the aggregate's overflow test for any matching
     // probe row, even if a key's build multiplicity itself exceeds uint64_t.
     if (value.count != std::numeric_limits<uint64_t>::max()) ++value.count;
-    return info.m_full ? StoreRowResult::BUFFER_FULL : StoreRowResult::ROW_STORED;
+    return info.m_full ? StoreRowResult::BUFFER_FULL
+                       : StoreRowResult::ROW_STORED;
   }
   if (!key_it_and_inserted.second && reject_duplicate_keys) {
     return StoreRowResult::ROW_STORED;

@@ -55,6 +55,7 @@
 #include "sql/iterators/window_iterators.h"
 #include "sql/join_optimizer/bit_utils.h"
 #include "sql/join_optimizer/cost_model.h"
+#include "sql/join_optimizer/counted_hash_join.h"
 #include "sql/join_optimizer/estimate_selectivity.h"
 #include "sql/join_optimizer/join_optimizer.h"
 #include "sql/join_optimizer/make_join_hypergraph.h"
@@ -696,8 +697,10 @@ bool IsExactIntegerEquality(Item_eq_base *equality) {
   }
 }
 
+}  // namespace
+
 Item_sum_count *CountedHashJoinAggregate(const THD *thd, JOIN *join,
-                                       const AccessPath *path) {
+                                         const AccessPath *path) {
   const auto &aggregate = path->aggregate();
   if (aggregate.child->type != AccessPath::HASH_JOIN ||
       aggregate.olap != UNSPECIFIED_OLAP_TYPE || join == nullptr ||
@@ -711,11 +714,10 @@ Item_sum_count *CountedHashJoinAggregate(const THD *thd, JOIN *join,
   const Query_expression *unit = join->query_expression();
   // A positive LIMIT without an offset leaves the single aggregate row
   // unchanged. In particular it does not limit the hash join's input.
-  if (qb->outer_query_block() != nullptr ||
-      unit->is_set_operation() || unit->select_limit_cnt == 0 ||
-      unit->offset_limit_cnt != 0 || !qb->is_implicitly_grouped() ||
-      qb->is_distinct() || qb->having_cond() != nullptr || qb->is_ordered() ||
-      qb->has_windows() ||
+  if (qb->outer_query_block() != nullptr || unit->is_set_operation() ||
+      unit->select_limit_cnt == 0 || unit->offset_limit_cnt != 0 ||
+      !qb->is_implicitly_grouped() || qb->is_distinct() ||
+      qb->having_cond() != nullptr || qb->is_ordered() || qb->has_windows() ||
       (qb->active_options() & OPTION_FOUND_ROWS)) {
     return nullptr;
   }
@@ -725,7 +727,8 @@ Item_sum_count *CountedHashJoinAggregate(const THD *thd, JOIN *join,
   if (expr->type != RelationalExpression::INNER_JOIN ||
       hash_join.rewrite_semi_to_inner || hash_join.store_rowids ||
       !expr->join_conditions.empty() || expr->equijoin_conditions.size() != 1 ||
-      !IsPlainInnoDBScan(hash_join.inner) || !IsPlainInnoDBScan(hash_join.outer) ||
+      !IsPlainInnoDBScan(hash_join.inner) ||
+      !IsPlainInnoDBScan(hash_join.outer) ||
       !IsExactIntegerEquality(expr->equijoin_conditions[0])) {
     return nullptr;
   }
@@ -747,8 +750,6 @@ Item_sum_count *CountedHashJoinAggregate(const THD *thd, JOIN *join,
   if (arg->type() != Item::INT_ITEM || arg->val_int() != 0) return nullptr;
   return down_cast<Item_sum_count *>(aggregate_item);
 }
-
-}  // namespace
 
 const Mem_root_array<Item *> *GetExtraHashJoinConditions(
     MEM_ROOT *mem_root, bool using_hypergraph_optimizer,

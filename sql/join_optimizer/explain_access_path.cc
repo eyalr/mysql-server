@@ -32,6 +32,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -55,10 +56,12 @@
 #include "sql/item_cmpfunc.h"
 #include "sql/item_subselect.h"
 #include "sql/item_sum.h"
+#include "sql/iterators/composite_iterators.h"
 #include "sql/iterators/row_iterator.h"
 #include "sql/join_optimizer/access_path.h"
 #include "sql/join_optimizer/bit_utils.h"
 #include "sql/join_optimizer/cost_model.h"
+#include "sql/join_optimizer/counted_hash_join.h"
 #include "sql/join_optimizer/materialize_path_parameters.h"
 #include "sql/join_optimizer/print_utils.h"
 #include "sql/join_optimizer/relational_expression.h"
@@ -1281,6 +1284,29 @@ static bool DoesDeduplicate(const AccessPath &path) {
          (path.type == AccessPath::SORT && path.sort().remove_duplicates);
 }
 
+static bool ExplainWeightedAggregate(const AccessPath *path, JOIN *join,
+                                     std::optional<uint64_t> *actual_matches) {
+  const THD *thd = current_thd;
+  // EXPLAIN FOR CONNECTION must not inspect another thread's iterator state.
+  if (join == nullptr || thd != join->thd || !thd->lex->is_explain()) {
+    return false;
+  }
+  if (thd->lex->is_explain_analyze) {
+    // Describe the mode that Init() actually selected, including any
+    // fallback which did not emit weighted records.
+    if (path->iterator == nullptr) return false;
+    const auto *iterator =
+        dynamic_cast<const CountedHashJoinAggregateIterator *>(
+            path->iterator->real_iterator());
+    if (iterator == nullptr || !iterator->used_weighted_rows()) return false;
+    *actual_matches = iterator->actual_join_matches();
+    return true;
+  }
+  // Plain EXPLAIN may not have instantiated any iterators.
+  return CountedHashJoinAllowed(thd) &&
+         CountedHashJoinAggregate(thd, join, path) != nullptr;
+}
+
 /**
    Given a json object, update it's appropriate json fields according to the
    input path. Also update the 'children' with a flat list of direct children
@@ -1727,6 +1753,9 @@ static unique_ptr<Json_object> SetObjectMembers(
 
       string json_join_type;
       description = HashJoinTypeToString(type, &json_join_type);
+      if (obj->get("join_output") != nullptr) {
+        description = "Counted inner hash join";
+      }
       if (predicate->expr->type == RelationalExpression::SEMIJOIN) {
         error |= AddMemberToObject<Json_string>(obj, "semijoin_strategy",
                                                 "firstmatch");
@@ -1918,6 +1947,9 @@ static unique_ptr<Json_object> SetObjectMembers(
     }
     case AccessPath::AGGREGATE: {
       string ret;
+      std::optional<uint64_t> actual_matches;
+      const bool weighted =
+          ExplainWeightedAggregate(path, join, &actual_matches);
       error |= AddMemberToObject<Json_string>(obj, "access_type", "aggregate");
       if (join->grouped || join->group_optimized_away) {
         error |= AddMemberToObject<Json_boolean>(obj, "group_by", true);
@@ -1936,7 +1968,7 @@ static unique_ptr<Json_object> SetObjectMembers(
           description = "Group aggregate: ";
         }
       } else {
-        description = "Aggregate: ";
+        description = weighted ? "Weighted aggregate: " : "Aggregate: ";
       }
 
       unique_ptr<Json_array> funcs(new (std::nothrow) Json_array());
@@ -1959,7 +1991,26 @@ static unique_ptr<Json_object> SetObjectMembers(
       // omit this field.
       error |= obj->add_alias("functions", std::move(funcs));
 
-      children->push_back({path->aggregate().child});
+      if (weighted) {
+        error |= AddMemberToObject<Json_string>(obj, "aggregate_mode",
+                                                "weighted_count");
+        // Only this aggregate consumes weighted records; mark its immediate
+        // hash child instead of marking arbitrary joins in the query block.
+        unique_ptr<Json_object> child = create_dom_ptr<Json_object>();
+        if (child == nullptr) return nullptr;
+        error |= AddMemberToObject<Json_string>(child, "join_output",
+                                                "weighted_rows");
+        error |= AddMemberToObject<Json_string>(child, "estimated_rows_kind",
+                                                "logical_join_matches");
+        if (actual_matches.has_value()) {
+          error |= AddMemberToObject<Json_uint>(
+              child, "actual_total_join_matches", *actual_matches);
+        }
+        children->push_back(
+            {path->aggregate().child, "", nullptr, std::move(child)});
+      } else {
+        children->push_back({path->aggregate().child});
+      }
       break;
     }
     case AccessPath::TEMPTABLE_AGGREGATE: {
@@ -2593,21 +2644,24 @@ void Explain_format_tree::ExplainPrintCosts(const Json_object *obj,
                                             string *explain) {
   bool has_first_cost = obj->get("estimated_first_row_cost") != nullptr;
   bool has_cost = obj->get("estimated_total_cost") != nullptr;
+  const bool weighted_rows = obj->get("join_output") != nullptr;
 
   if (has_cost) {
     double last_cost = GetJSONDouble(obj, "estimated_total_cost");
     assert(obj->get("estimated_rows") != nullptr);
     double rows = GetJSONDouble(obj, "estimated_rows");
     std::ostringstream stream;
+    const char *estimated_rows =
+        weighted_rows ? " estimated_join_matches=" : " rows=";
 
     if (has_first_cost) {
       double first_row_cost = GetJSONDouble(obj, "estimated_first_row_cost");
       stream << "  (cost=" << FormatNumberReadably(first_row_cost) << ".."
-             << FormatNumberReadably(last_cost)
-             << " rows=" << FormatNumberReadably(rows) << ")";
+             << FormatNumberReadably(last_cost) << estimated_rows
+             << FormatNumberReadably(rows) << ")";
     } else {
-      stream << "  (cost=" << FormatNumberReadably(last_cost)
-             << " rows=" << FormatNumberReadably(rows) << ")";
+      stream << "  (cost=" << FormatNumberReadably(last_cost) << estimated_rows
+             << FormatNumberReadably(rows) << ")";
     }
     DBUG_EXECUTE_IF("print_ap_signature", {
       stream << " signature=("
@@ -2639,8 +2693,15 @@ void Explain_format_tree::ExplainPrintCosts(const Json_object *obj,
       std::ostringstream stream;
       stream << "(actual time=" << FormatNumberReadably(actual_first_row_ms)
              << ".." << FormatNumberReadably(actual_last_row_ms)
-             << " rows=" << FormatNumberReadably(actual_rows)
-             << " loops=" << FormatNumberReadably(actual_loops) << ")";
+             << (weighted_rows ? " weighted_rows=" : " rows=")
+             << FormatNumberReadably(actual_rows)
+             << " loops=" << FormatNumberReadably(actual_loops);
+      if (const Json_dom *total = obj->get("actual_total_join_matches");
+          total != nullptr) {
+        stream << " total_join_matches="
+               << down_cast<const Json_uint *>(total)->value();
+      }
+      stream << ")";
 
       *explain += stream.str();
     }
