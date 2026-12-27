@@ -44,15 +44,33 @@ SELECT 1000 + 512 * p.n + s.n, 0, 1000 + 512 * p.n + s.n
 FROM prefix_range_numbers AS p CROSS JOIN prefix_range_numbers AS s
 WHERE p.n < 98 ORDER BY p.n, s.n;
 
+CREATE TABLE prefix_range_unsigned (
+  a INT NOT NULL, b BIGINT UNSIGNED NOT NULL, v INT NOT NULL,
+  PRIMARY KEY(a, b)
+) ENGINE = InnoDB;
+INSERT INTO prefix_range_unsigned
+SELECT a, 18446744073709551488 + b, v
+FROM prefix_range_skew ORDER BY a, b;
+
+CREATE TABLE prefix_range_signed (
+  a INT NOT NULL, b BIGINT NOT NULL, v INT NOT NULL,
+  PRIMARY KEY(a, b)
+) ENGINE = InnoDB;
+INSERT INTO prefix_range_signed
+SELECT a, -9223372036854775808 + b, v
+FROM prefix_range_skew WHERE a BETWEEN 2 AND 65 ORDER BY a, b;
+
 --disable_result_log
-ANALYZE TABLE prefix_range_sparse, prefix_range_dense, prefix_range_skew;
+ANALYZE TABLE prefix_range_sparse, prefix_range_dense, prefix_range_skew,
+              prefix_range_unsigned, prefix_range_signed;
 --enable_result_log
 
 --let $hot_below = query_get_value(SELECT GROUP_CONCAT(n + 2 ORDER BY n) AS vals FROM prefix_range_numbers WHERE n < 199, vals, 1)
 --let $hot_at_limit = query_get_value(SELECT GROUP_CONCAT(n + 2 ORDER BY n) AS vals FROM prefix_range_numbers WHERE n < 200, vals, 1)
 --let $cold_first = query_get_value(SELECT GROUP_CONCAT(n ORDER BY n) AS vals FROM prefix_range_numbers WHERE n < 199, vals, 1)
+--let $cold_below = query_get_value(SELECT GROUP_CONCAT(n + 1000 ORDER BY n) AS vals FROM prefix_range_numbers WHERE n < 199, vals, 1)
 --let $cold_at_limit = query_get_value(SELECT GROUP_CONCAT(n + 1000 ORDER BY n) AS vals FROM prefix_range_numbers WHERE n < 200, vals, 1)
---let $skew_suffixes = 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+--let $skew_suffixes = 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,16
 --let $prefixes_128 = query_get_value(SELECT GROUP_CONCAT(n ORDER BY n) AS vals FROM prefix_range_numbers WHERE n < 128, vals, 1)
 --let $suffixes_256 = query_get_value(SELECT GROUP_CONCAT(n ORDER BY n) AS vals FROM prefix_range_numbers WHERE n % 2 = 0, vals, 1)
 
@@ -137,6 +155,42 @@ eval $trace_chosen_ranges;
 eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_sparse WHERE a IN ($prefixes_128) AND b IN ($suffixes_256);
 eval $trace_chosen_ranges;
 
+--let $contiguous = 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+--let $signed = -8,-7,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,7,0
+--let $signed_min = -9223372036854775808,-9223372036854775807,-9223372036854775806,-9223372036854775805,-9223372036854775804,-9223372036854775803,-9223372036854775802,-9223372036854775801,-9223372036854775800,-9223372036854775799,-9223372036854775798,-9223372036854775797,-9223372036854775796,-9223372036854775795,-9223372036854775794,-9223372036854775793
+--let $signed_gap = -8,-7,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,8
+--let $hot_above = $hot_at_limit,1000
+--let $boundary_prefixes = query_get_value(SELECT GROUP_CONCAT(n + 2 ORDER BY n) AS vals FROM prefix_range_numbers WHERE n < 64, vals, 1)
+--let $unsigned_tail = 18446744073709551601,18446744073709551602,18446744073709551603,18446744073709551604,18446744073709551605,18446744073709551606,18446744073709551607,18446744073709551608,18446744073709551609,18446744073709551610,18446744073709551611,18446744073709551612,18446744073709551613,18446744073709551614,18446744073709551615
+--let $unsigned_suffixes = 18446744073709551600,$unsigned_tail
+--let $trace_exact_spans = SELECT COALESCE(JSON_CONTAINS(JSON_EXTRACT(TRACE, '\$**.exact_suffix_span'), 'true'), 0) AS exact_suffix_span, COALESCE(JSON_CONTAINS(JSON_EXTRACT(TRACE, '\$**.index_dives_for_exact_spans'), 'false'), 0) AS exact_span_without_dives, JSON_LENGTH(JSON_EXTRACT(JSON_EXTRACT(TRACE, '\$**.chosen_range_access_summary.range_access_plan.ranges'), '$[0]')) AS range_count FROM information_schema.optimizer_trace
+
+--echo Contiguous suffixes at and above the index dive limit
+eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_skew WHERE a IN ($hot_at_limit) AND b IN ($contiguous);
+eval $trace_exact_spans;
+eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_skew WHERE a IN ($hot_above) AND b IN ($contiguous);
+eval $trace_exact_spans;
+
+--echo Signed suffixes crossing zero with a duplicate
+eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_skew WHERE a IN ($hot_at_limit) AND b IN ($signed);
+eval $trace_exact_spans;
+
+--echo Exact signed span beginning at BIGINT minimum
+eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_signed WHERE a IN ($boundary_prefixes) AND b IN ($signed_min);
+eval $trace_exact_spans;
+
+--echo Gapped negative literals retain full-key probing
+eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_skew WHERE a IN ($cold_below) AND b IN ($signed_gap);
+eval $trace_chosen_ranges;
+eval $trace_exact_spans;
+
+--echo Exact unsigned span ending at BIGINT UNSIGNED maximum
+eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_unsigned WHERE a IN ($boundary_prefixes) AND b IN ($unsigned_suffixes);
+eval $trace_exact_spans;
+--echo Unsigned endpoints cannot form a span across a gap
+eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_unsigned WHERE a IN ($boundary_prefixes) AND b IN (0,$unsigned_tail);
+eval $trace_exact_spans;
+
 --echo Index dives explicitly enabled at all range counts
 SET SESSION eq_range_index_dive_limit = 0;
 eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_skew WHERE a IN ($hot_at_limit) AND b IN ($skew_suffixes);
@@ -148,5 +202,5 @@ SET optimizer_trace = 'enabled=off';
 SET SESSION eq_range_index_dive_limit = @saved_prefix_dive_limit;
 SET @saved_prefix_dive_limit = NULL;
 DROP TABLE prefix_range_sparse, prefix_range_dense, prefix_range_skew,
-           prefix_range_numbers;
+           prefix_range_unsigned, prefix_range_signed, prefix_range_numbers;
 --enable_query_log

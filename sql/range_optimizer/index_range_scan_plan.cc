@@ -31,6 +31,7 @@
 
 #include "my_alloc.h"
 #include "my_base.h"
+#include "my_byteorder.h"
 #include "my_inttypes.h"
 #include "my_sys.h"
 #include "mysql/strings/m_ctype.h"
@@ -593,10 +594,40 @@ static uint sel_arg_range_seq_next_prefix_preflight(range_seq_t rseq,
 }
 
 struct Adaptive_prefix_range {
-  uint full_ranges;
+  uint full_ranges = 0;
   double cost_limit;
-  bool chosen = false;
+  const SEL_ROOT *contiguous_suffix = nullptr;
+  bool exact_chosen = false;
+  bool allow_prefix = false;
+  bool prefix_chosen = false;
 };
+
+// The visitor consumes each span immediately. Stack nodes avoid charging an
+// optional candidate to the optimizer's temporary range memory budget.
+template <class Visitor>
+static bool for_each_exact_suffix_span(THD *thd, const SEL_ROOT *prefixes,
+                                       const SEL_ROOT *suffix,
+                                       Visitor &&visit) {
+  const SEL_ARG *first = suffix->root->first();
+  const SEL_ARG *last = suffix->root->last();
+  SEL_ARG span(first->field, 1, first->min_value, last->max_value, 0, 0, false,
+               true, HA_READ_INVALID);
+  SEL_ROOT span_tree(&span);
+
+  for (const SEL_ARG *prefix = prefixes->root->first(); prefix != nullptr;
+       prefix = prefix->next) {
+    if (thd->killed) return true;
+    SEL_ARG point(prefix->field, prefix->min_value, prefix->max_value, true);
+    point.set_next_key_part(&span_tree);
+    SEL_ROOT point_tree(&point);
+    if (visit(&point_tree)) return true;
+  }
+  return thd->killed != 0;
+}
+
+static double clustered_range_cpu_cost(const TABLE *table, double rows) {
+  return table->cost_model()->row_evaluate_cost(rows) + 0.01;
+}
 
 static ha_rows check_quick_select_impl(
     THD *thd, RANGE_OPT_PARAM *param, uint idx, bool index_only, SEL_ROOT *tree,
@@ -604,6 +635,8 @@ static ha_rows check_quick_select_impl(
     bool skip_records_in_range, uint *mrr_flags, uint *bufsize,
     Cost_estimate *cost, bool *is_ror_scan, bool *is_imerge_scan,
     Adaptive_prefix_range *adaptive) {
+  *is_ror_scan = false;
+  *is_imerge_scan = false;
   uchar min_key[MAX_KEY_LENGTH + MAX_FIELD_WIDTH];
   uchar max_key[MAX_KEY_LENGTH + MAX_FIELD_WIDTH];
 
@@ -659,7 +692,37 @@ static ha_rows check_quick_select_impl(
   };
 
   const uint dive_limit = thd->variables.eq_range_index_dive_limit;
-  if (adaptive != nullptr) {
+  if (adaptive != nullptr && adaptive->contiguous_suffix != nullptr &&
+      !thd->killed) {
+    const uint full_ranges = adaptive->full_ranges;
+    const uint prefix_count = static_cast<uint>(tree->elements);
+    const double cpu_cost = clustered_range_cpu_cost(param->table, full_ranges);
+    const double full_cost =
+        file->read_cost(keynr, full_ranges, full_ranges).total_cost() +
+        cpu_cost;
+    *mrr_flags = initial_mrr_flags;
+    *bufsize = thd->variables.read_rnd_buff_size;
+    cost->reset();
+
+    // The exact intervals contain at most the same number of rows as the
+    // unique pair ranges estimate. Use this bound without any index dives.
+    if (file->multi_range_read_info(keynr, prefix_count, full_ranges, bufsize,
+                                    mrr_flags, cost) == 0) {
+      cost->add_cpu(cpu_cost);
+      if (cost->total_cost() < min(adaptive->cost_limit, full_cost)) {
+        if (thd->killed || thd->is_error()) return HA_POS_ERROR;
+        adaptive->exact_chosen = true;
+        rows = full_ranges;
+        seq.max_key_part = 1;
+        seq.range_count = prefix_count;
+        *is_ror_scan = true;
+        param->use_index_statistics = false;
+      }
+    }
+  }
+
+  if (adaptive != nullptr && !adaptive->exact_chosen &&
+      adaptive->allow_prefix) {
     const double full_ranges = adaptive->full_ranges;
     const double row_limit = full_ranges / 2;
 
@@ -682,17 +745,18 @@ static ha_rows check_quick_select_impl(
         */
         Cost_estimate full_cost =
             file->read_cost(keynr, full_ranges, full_ranges);
-        full_cost.add_cpu(
-            param->table->cost_model()->row_evaluate_cost(full_ranges) + 0.01);
+        full_cost.add_cpu(clustered_range_cpu_cost(param->table, full_ranges));
 
         // The prefix cost includes rows rejected by the residual predicate.
-        adaptive->chosen = cost->total_cost() < 0.8 * full_cost.total_cost() &&
-                           cost->total_cost() < adaptive->cost_limit;
+        adaptive->prefix_chosen =
+            cost->total_cost() < 0.8 * full_cost.total_cost() &&
+            cost->total_cost() < adaptive->cost_limit;
       }
     }
   }
 
-  if (adaptive == nullptr || !adaptive->chosen) {
+  if (adaptive == nullptr ||
+      (!adaptive->exact_chosen && !adaptive->prefix_chosen)) {
     // Switch from index dives to statistics for sufficiently many equalities.
     uint range_count = 0;
     param->use_index_statistics =
@@ -923,27 +987,45 @@ static bool has_adaptive_range_hints(const LEX &lex, const Query_block &block,
   return false;
 }
 
-/**
-  Return the number of full equality ranges for an eligible pair of independent
-  IN lists, or zero if the existing range selection should be used.
+// Decode the little-endian key images that the integer fields compare.
+// Sign-extend signed INT before converting to the unsigned subtraction domain.
+static ulonglong integer_key_image(const Field *field, const uchar *value) {
+  if (field->type() == MYSQL_TYPE_LONGLONG) return uint8korr(value);
+  if (field->is_unsigned()) return uint4korr(value);
+  return static_cast<ulonglong>(sint4korr(value));
+}
 
-  Range analysis shares the suffix tree between all leading equality nodes.
-  Verify that shape, then count the product without visiting the pairs.
+// MySQL parses a leading minus as an Item_func_neg rather than part of
+// the integer literal. Allow only a single negation with a signed result
+// that fits in a longlong, including the magnitude of LLONG_MIN.
+static bool is_negative_integer_literal(const Item *item) {
+  if (item->type() != Item::FUNC_ITEM) return false;
+  const auto *func = down_cast<const Item_func *>(item);
+  if (func->functype() != Item_func::NEG_FUNC || func->argument_count() != 1 ||
+      func->result_type() != INT_RESULT) {
+    return false;
+  }
+  // NEG_FUNC resolves an out-of-range unsigned magnitude to DECIMAL_RESULT.
+  // A signed operand must still be a nonnegative magnitude.
+  Item *magnitude = func->arguments()[0];
+  return magnitude->type() == Item::INT_ITEM && magnitude->const_item() &&
+         (magnitude->unsigned_flag || magnitude->val_int() >= 0);
+}
+
+/**
+  Identify eligible independent point lists and their full pair count.
+  Distinct sorted suffix points form an exact interval if their count fills
+  the integer distance between the endpoints.
 */
-static uint count_adaptive_full_ranges(const THD *thd,
-                                       const RANGE_OPT_PARAM *param, uint keynr,
-                                       const SEL_ROOT *key, Item *condition) {
+static void find_adaptive_ranges(const THD *thd, const RANGE_OPT_PARAM *param,
+                                 uint keynr, const SEL_ROOT *key,
+                                 Item *condition, Adaptive_prefix_range *out) {
   if (condition == nullptr || key == nullptr ||
       key->type != SEL_ROOT::Type::KEY_RANGE || key->elements < 2) {
-    return 0;
+    return;
   }
-  // Require dives on the requested prefixes. A table-wide average can
-  // underestimate hot prefixes even when the table is mostly sparse.
-  const uint dive_limit = thd->variables.eq_range_index_dive_limit;
-  if (dive_limit != 0 && key->elements >= dive_limit) return 0;
-
   const SEL_ARG *root = key->root;
-  if (root == nullptr || root == null_element || root->part != 0) return 0;
+  if (root == nullptr || root == null_element || root->part != 0) return;
 
   // An eligible suffix is shared by every prefix, including the root.
   const SEL_ROOT *suffix = root->next_key_part;
@@ -951,10 +1033,10 @@ static uint count_adaptive_full_ranges(const THD *thd,
       suffix->elements < 16 || suffix->root == nullptr ||
       suffix->root == null_element || suffix->root->part != 1 ||
       key->elements > std::numeric_limits<uint>::max() / suffix->elements) {
-    return 0;
+    return;
   }
   const uint full_ranges = static_cast<uint>(key->elements * suffix->elements);
-  if (full_ranges < 1024) return 0;
+  if (full_ranges < 1024) return;
 
   const TABLE *table = param->table;
   const Query_block *query_block = param->query_block;
@@ -967,7 +1049,7 @@ static uint count_adaptive_full_ranges(const THD *thd,
       query_block->leaf_table_count != 1 ||
       thd->tx_isolation == ISO_SERIALIZABLE ||
       thd->locked_tables_mode != LTM_NONE) {
-    return 0;
+    return;
   }
 
   // A positive LIMIT cannot terminate the input of a single-group aggregate.
@@ -976,7 +1058,7 @@ static uint count_adaptive_full_ranges(const THD *thd,
        query_block->offset_limit != nullptr ||
        query_block->select_limit->type() != Item::INT_ITEM ||
        query_block->select_limit->val_int() <= 0)) {
-    return 0;
+    return;
   }
   if (table_ref->index_hints != nullptr || !table_ref->is_base_table() ||
       table_ref->referencing_view != nullptr ||
@@ -986,18 +1068,15 @@ static uint count_adaptive_full_ranges(const THD *thd,
       table->s->tmp_table != NO_TMP_TABLE || table->s->keys != 1 ||
       keynr != table->s->primary_key || table->force_index ||
       !table->file->primary_key_is_clustered()) {
-    return 0;
+    return;
   }
 
   const KEY &primary_key = table->key_info[keynr];
   if (primary_key.algorithm != HA_KEY_ALG_BTREE ||
       primary_key.user_defined_key_parts != 2 ||
-      primary_key.actual_key_parts != 2 ||
-      (primary_key.has_records_per_key(0) &&
-       primary_key.records_per_key(0) >= 0.5 * suffix->elements)) {
-    return 0;
+      primary_key.actual_key_parts != 2) {
+    return;
   }
-  if (has_adaptive_range_hints(*thd->lex, *query_block, *table_ref)) return 0;
 
   for (uint part = 0; part < 2; ++part) {
     const KEY_PART_INFO &key_part = primary_key.key_part[part];
@@ -1007,57 +1086,86 @@ static uint count_adaptive_full_ranges(const THD *thd,
         (key_part.key_part_flag & HA_REVERSE_SORT) ||
         (field->type() != MYSQL_TYPE_LONG &&
          field->type() != MYSQL_TYPE_LONGLONG)) {
-      return 0;
+      return;
     }
+  }
+
+  const Field *suffix_field = primary_key.key_part[1].field;
+  const SEL_ARG *first = suffix->root->first();
+  const SEL_ARG *last = suffix->root->last();
+  if (first->field != suffix_field || last->field != suffix_field ||
+      !first->is_singlepoint() || !last->is_singlepoint()) {
+    return;
+  }
+  // Unsigned subtraction also covers a signed run that crosses zero.
+  const bool contiguous =
+      integer_key_image(suffix_field, last->max_value) -
+          integer_key_image(suffix_field, first->min_value) ==
+      suffix->elements - 1;
+  const uint dive_limit = thd->variables.eq_range_index_dive_limit;
+  const bool allow_prefix =
+      (dive_limit == 0 || key->elements < dive_limit) &&
+      (!primary_key.has_records_per_key(0) ||
+       primary_key.records_per_key(0) < 0.5 * suffix->elements);
+  if ((!contiguous && !allow_prefix) ||
+      has_adaptive_range_hints(*thd->lex, *query_block, *table_ref)) {
+    return;
   }
 
   // Only a conjunction of two positive scalar IN predicates on the key parts.
   if (condition->type() != Item::COND_ITEM ||
       down_cast<Item_cond *>(condition)->functype() !=
           Item_func::COND_AND_FUNC) {
-    return 0;
+    return;
   }
   const auto &conjuncts =
       *down_cast<Item_cond_and *>(condition)->argument_list();
-  if (conjuncts.elements != 2) return 0;
+  if (conjuncts.elements != 2) return;
   uint parts_seen = 0;
+  bool integer_literals_only = true;
   for (const Item &conjunct : conjuncts) {
     if (conjunct.type() != Item::FUNC_ITEM ||
         down_cast<const Item_func &>(conjunct).functype() !=
             Item_func::IN_FUNC) {
-      return 0;
+      return;
     }
     const auto &in = down_cast<const Item_func_in &>(conjunct);
     const Item *predicand = in.arguments()[0];
-    if (in.negated || predicand->type() != Item::FIELD_ITEM) return 0;
+    if (in.negated || predicand->type() != Item::FIELD_ITEM) return;
     const Field *field = down_cast<const Item_field *>(predicand)->field;
     if (field == primary_key.key_part[0].field)
       parts_seen |= 1;
     else if (field == primary_key.key_part[1].field)
       parts_seen |= 2;
     else
-      return 0;
+      return;
     for (uint arg = 1; arg < in.argument_count(); ++arg) {
-      if (in.arguments()[arg]->type() != Item::INT_ITEM) return 0;
+      const Item *item = in.arguments()[arg];
+      if (item->type() == Item::INT_ITEM) continue;
+      if (!contiguous || !is_negative_integer_literal(item)) return;
+      // This exception is specific to exact spans.
+      integer_literals_only = false;
     }
   }
-  if (parts_seen != 3) return 0;
+  if (parts_seen != 3) return;
 
   for (const SEL_ARG *prefix = root->first(); prefix != nullptr;
        prefix = prefix->next) {
-    if (prefix->maybe_flag || !prefix->is_singlepoint() ||
+    if (thd->killed || prefix->maybe_flag || !prefix->is_singlepoint() ||
         prefix->next_key_part != suffix) {
-      return 0;
+      return;
     }
   }
   for (const SEL_ARG *part = suffix->root->first(); part != nullptr;
        part = part->next) {
-    if (part->maybe_flag || !part->is_singlepoint() ||
-        part->next_key_part != nullptr) {
-      return 0;
+    if (thd->killed || part->maybe_flag || !part->is_singlepoint() ||
+        part->field != suffix_field || part->next_key_part != nullptr) {
+      return;
     }
   }
-  return full_ranges;
+  out->full_ranges = full_ranges;
+  out->contiguous_suffix = contiguous ? suffix : nullptr;
+  out->allow_prefix = allow_prefix && integer_literals_only;
 }
 
 AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
@@ -1072,6 +1180,7 @@ AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
   ha_rows best_records = 0; /* protected by key_to_read */
   uint best_mrr_flags = 0, best_buf_size = 0;
   uint best_num_key_parts = MAX_REF_PARTS;
+  const SEL_ROOT *best_exact_suffix = nullptr;
   double read_cost = cost_est;
   DBUG_TRACE;
   Opt_trace_context *const trace = &thd->opt_trace;
@@ -1109,11 +1218,10 @@ AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
       Opt_trace_object trace_idx(trace);
       trace_idx.add_utf8("index", param->table->key_info[keynr].name);
       bool is_ror_scan, is_imerge_scan;
-      Adaptive_prefix_range adaptive{
-          !skip_records_in_range && !force_index_merge && !ror_only
-              ? count_adaptive_full_ranges(thd, param, keynr, key, condition)
-              : 0,
-          read_cost};
+      Adaptive_prefix_range adaptive{0, read_cost};
+      if (!skip_records_in_range && !force_index_merge && !ror_only) {
+        find_adaptive_ranges(thd, param, keynr, key, condition, &adaptive);
+      }
       found_records = check_quick_select_impl(
           thd, param, idx, read_index_only, key, update_tbl_stats,
           order_direction, skip_records_in_range, &mrr_flags, &buf_size, &cost,
@@ -1138,7 +1246,7 @@ AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
 
         String range_info;
         range_info.set_charset(system_charset_info);
-        if (adaptive.chosen) {
+        if (adaptive.prefix_chosen) {
           for (const SEL_ARG *prefix = key->root->first(); prefix != nullptr;
                prefix = prefix->next) {
             append_range(&range_info, key_part, prefix->min_value,
@@ -1146,18 +1254,31 @@ AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
             trace_range.add_utf8(range_info.ptr(), range_info.length());
             range_info.length(0);
           }
+        } else if (adaptive.exact_chosen) {
+          if (for_each_exact_suffix_span(
+                  thd, key, adaptive.contiguous_suffix, [&](SEL_ROOT *point) {
+                    append_range_all_keyparts(&trace_range, nullptr,
+                                              &range_info, point, key_part,
+                                              false);
+                    return false;
+                  })) {
+            return nullptr;
+          }
         } else {
           append_range_all_keyparts(&trace_range, nullptr, &range_info, key,
                                     key_part, false);
         }
         trace_range.end();  // NOTE: ends the tracing scope
-        if (adaptive.chosen) {
+        if (adaptive.prefix_chosen) {
           trace_idx.add("adaptive_prefix", true)
               .add("full_key_ranges", adaptive.full_ranges);
         }
 
-        /// No cost calculation when index dive is skipped.
-        if (skip_records_in_range)
+        if (adaptive.exact_chosen) {
+          trace_idx.add("exact_suffix_span", true)
+              .add("full_key_ranges", adaptive.full_ranges)
+              .add("index_dives_for_exact_spans", false);
+        } else if (skip_records_in_range)
           trace_idx.add_alnum("index_dives_for_range_access",
                               "skipped_due_to_force_index");
         else
@@ -1196,10 +1317,12 @@ AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
         read_cost = cost.total_cost();
         best_records = found_records;
         key_to_read = key;
+        best_exact_suffix =
+            adaptive.exact_chosen ? adaptive.contiguous_suffix : nullptr;
         best_idx = idx;
         best_mrr_flags = mrr_flags;
         best_buf_size = buf_size;
-        best_num_key_parts = adaptive.chosen ? 1 : MAX_REF_PARTS;
+        best_num_key_parts = adaptive.prefix_chosen ? 1 : MAX_REF_PARTS;
         is_best_idx_imerge_scan = is_imerge_scan;
       } else {
         trace_idx.add("chosen", false);
@@ -1224,14 +1347,22 @@ AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
 
   Quick_ranges ranges(param->return_mem_root);
   unsigned used_key_parts, num_exact_key_parts;
-  if (get_ranges_from_tree(param->return_mem_root, param->table,
-                           param->key[best_idx], param->real_keynr[best_idx],
-                           key_to_read, best_num_key_parts, &used_key_parts,
-                           &num_exact_key_parts, &ranges)) {
+  const auto emit_ranges = [&](SEL_ROOT *range_tree) {
+    return get_ranges_from_tree(
+        param->return_mem_root, param->table, param->key[best_idx],
+        param->real_keynr[best_idx], range_tree, best_num_key_parts,
+        &used_key_parts, &num_exact_key_parts, &ranges);
+  };
+  if (best_exact_suffix != nullptr
+          ? for_each_exact_suffix_span(thd, key_to_read, best_exact_suffix,
+                                       emit_ranges)
+          : emit_ranges(key_to_read)) {
     return nullptr;
   }
   // The classic optimizer retains the condition, including the omitted suffix.
   assert(best_num_key_parts != 1 || num_exact_key_parts == 1);
+  assert(best_exact_suffix == nullptr ||
+         (used_key_parts == 2 && num_exact_key_parts == 2));
 
   KEY *used_key = &param->table->key_info[param->real_keynr[best_idx]];
 
