@@ -1,6 +1,11 @@
 --source include/have_optimizer_trace.inc
 --source include/not_hypergraph.inc
 
+# View protocol rewrites the queries whose optimizer traces are inspected.
+# Cursor protocol fails on the fixture's CREATE TABLE statements.
+--source include/no_view_protocol.inc
+--source include/no_cursor_protocol.inc
+
 --disable_query_log
 CREATE TABLE prefix_range_numbers (n INT PRIMARY KEY) ENGINE = InnoDB;
 INSERT INTO prefix_range_numbers
@@ -23,10 +28,36 @@ SELECT p.n, 2 * s.n, p.n * 10 + 2 * s.n
 FROM prefix_range_numbers AS p CROSS JOIN prefix_range_numbers AS s
 WHERE p.n < 128 AND s.n < 64 ORDER BY p.n, s.n;
 
+CREATE TABLE prefix_range_skew (
+  a INT NOT NULL, b INT NOT NULL, v INT NOT NULL, PRIMARY KEY(a, b)
+) ENGINE = InnoDB STATS_PERSISTENT = 1 STATS_AUTO_RECALC = 0
+  STATS_SAMPLE_PAGES = 1024;
+# The table-wide average is below eight rows per prefix. Prefixes 2 through
+# 201 have 128 rows apiece, with two singleton prefixes before them.
+INSERT INTO prefix_range_skew VALUES (0, 0, 1), (1, 0, 1);
+INSERT INTO prefix_range_skew
+SELECT p.n + 2, s.n, s.n + 1
+FROM prefix_range_numbers AS p CROSS JOIN prefix_range_numbers AS s
+WHERE p.n < 200 AND s.n < 128 ORDER BY p.n, s.n;
+INSERT INTO prefix_range_skew
+SELECT 1000 + 512 * p.n + s.n, 0, 1000 + 512 * p.n + s.n
+FROM prefix_range_numbers AS p CROSS JOIN prefix_range_numbers AS s
+WHERE p.n < 98 ORDER BY p.n, s.n;
+
 --disable_result_log
-ANALYZE TABLE prefix_range_sparse, prefix_range_dense;
+ANALYZE TABLE prefix_range_sparse, prefix_range_dense, prefix_range_skew;
 --enable_result_log
 
+--let $hot_below = query_get_value(SELECT GROUP_CONCAT(n + 2 ORDER BY n) AS vals FROM prefix_range_numbers WHERE n < 199, vals, 1)
+--let $hot_at_limit = query_get_value(SELECT GROUP_CONCAT(n + 2 ORDER BY n) AS vals FROM prefix_range_numbers WHERE n < 200, vals, 1)
+--let $cold_first = query_get_value(SELECT GROUP_CONCAT(n ORDER BY n) AS vals FROM prefix_range_numbers WHERE n < 199, vals, 1)
+--let $cold_at_limit = query_get_value(SELECT GROUP_CONCAT(n + 1000 ORDER BY n) AS vals FROM prefix_range_numbers WHERE n < 200, vals, 1)
+--let $skew_suffixes = 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+--let $prefixes_128 = query_get_value(SELECT GROUP_CONCAT(n ORDER BY n) AS vals FROM prefix_range_numbers WHERE n < 128, vals, 1)
+--let $suffixes_256 = query_get_value(SELECT GROUP_CONCAT(n ORDER BY n) AS vals FROM prefix_range_numbers WHERE n % 2 = 0, vals, 1)
+
+SET @saved_prefix_dive_limit = @@SESSION.eq_range_index_dive_limit;
+SET SESSION eq_range_index_dive_limit = 200;
 SET optimizer_trace = 'enabled=on';
 SET optimizer_trace_max_mem_size = 1048576;
 --let $prefixes = 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,7,0
@@ -86,6 +117,36 @@ eval EXPLAIN SELECT v FROM prefix_range_sparse WHERE $pred LIMIT 1;
 --enable_result_log
 eval $trace_prefix;
 
+# The final range plan's interval count distinguishes full point probes
+# from one range per prefix.
+--let $trace_chosen_ranges = SELECT COALESCE(JSON_CONTAINS(JSON_EXTRACT(TRACE, '\$**.adaptive_prefix'), 'true'), 0) AS adaptive_prefix, JSON_LENGTH(JSON_EXTRACT(JSON_EXTRACT(TRACE, '\$**.chosen_range_access_summary.range_access_plan.ranges'), '$[0]')) AS range_count FROM information_schema.optimizer_trace
+
+--echo Mixed table below and at the index dive limit
+eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_skew WHERE a IN ($hot_below) AND b IN ($skew_suffixes);
+eval $trace_chosen_ranges;
+eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_skew WHERE a IN ($hot_at_limit) AND b IN ($skew_suffixes);
+eval $trace_chosen_ranges;
+eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_skew WHERE a IN ($cold_at_limit) AND b IN ($skew_suffixes);
+eval $trace_chosen_ranges;
+
+--echo Cold first prefixes with a hot tail
+eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_skew WHERE a IN ($cold_first) AND b IN ($skew_suffixes);
+eval $trace_chosen_ranges;
+
+--echo Sparse 128 by 256 lists below the index dive limit
+eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_sparse WHERE a IN ($prefixes_128) AND b IN ($suffixes_256);
+eval $trace_chosen_ranges;
+
+--echo Index dives explicitly enabled at all range counts
+SET SESSION eq_range_index_dive_limit = 0;
+eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_skew WHERE a IN ($hot_at_limit) AND b IN ($skew_suffixes);
+eval $trace_chosen_ranges;
+eval SELECT COUNT(*) AS n, SUM(v) AS s FROM prefix_range_skew WHERE a IN ($cold_at_limit) AND b IN ($skew_suffixes);
+eval $trace_chosen_ranges;
+
 SET optimizer_trace = 'enabled=off';
-DROP TABLE prefix_range_sparse, prefix_range_dense, prefix_range_numbers;
+SET SESSION eq_range_index_dive_limit = @saved_prefix_dive_limit;
+SET @saved_prefix_dive_limit = NULL;
+DROP TABLE prefix_range_sparse, prefix_range_dense, prefix_range_skew,
+           prefix_range_numbers;
 --enable_query_log

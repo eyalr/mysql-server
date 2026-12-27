@@ -685,10 +685,10 @@ int test_quick_select(THD *thd, MEM_ROOT *return_mem_root,
       */
       Opt_trace_object trace_range_alt(trace, "analyzing_range_alternatives",
                                        Opt_trace_context::RANGE_OPTIMIZER);
-      AccessPath *range_path = get_key_scans_params(
-          thd, &param, tree, false, true, interesting_order,
-          skip_records_in_range, best_cost, /*ror_only=*/false, needed_reg,
-          cond);
+      AccessPath *range_path =
+          get_key_scans_params(thd, &param, tree, false, true,
+                               interesting_order, skip_records_in_range,
+                               best_cost, /*ror_only=*/false, needed_reg, cond);
 
       /* Get best 'range' plan and prepare data for making other plans */
       if (range_path) {

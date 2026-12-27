@@ -42,3 +42,35 @@ adaptive_prefix
 0
 adaptive_prefix
 0
+Mixed table below and at the index dive limit
+n	s
+3184	27064
+adaptive_prefix	range_count
+0	3184
+n	s
+3200	27200
+adaptive_prefix	range_count
+0	3200
+n	s
+200	219900
+adaptive_prefix	range_count
+0	3200
+Cold first prefixes with a hot tail
+n	s
+3154	26794
+adaptive_prefix	range_count
+0	3184
+Sparse 128 by 256 lists below the index dive limit
+n	s
+512	326656
+adaptive_prefix	range_count
+1	128
+Index dives explicitly enabled at all range counts
+n	s
+3200	27200
+adaptive_prefix	range_count
+0	3200
+n	s
+200	219900
+adaptive_prefix	range_count
+1	200

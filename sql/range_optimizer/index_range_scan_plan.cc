@@ -377,8 +377,8 @@ static uint sel_arg_range_seq_next(range_seq_t rseq, KEY_MULTI_RANGE *range) {
       3) the range predicate on the next keypart is usable
   */
   while (key_tree->part + 1U < seq->num_key_parts &&
-         key_tree->next_key_part &&                                  // 1)
-         key_tree->next_key_part->root != null_element &&            // 1)
+         key_tree->next_key_part &&                                    // 1)
+         key_tree->next_key_part->root != null_element &&              // 1)
          key_tree->next_key_part->root->part == key_tree->part + 1 &&  // 2)
          key_tree->next_key_part->type == SEL_ROOT::Type::KEY_RANGE)   // 3)
   {
@@ -583,6 +583,15 @@ static uint sel_arg_range_seq_next(range_seq_t rseq, KEY_MULTI_RANGE *range) {
   return 0;
 }
 
+// This bounded sequence is used only to reject a prefix candidate early.
+static uint sel_arg_range_seq_next_prefix_preflight(range_seq_t rseq,
+                                                    KEY_MULTI_RANGE *range) {
+  const auto *seq = static_cast<const Sel_arg_range_sequence *>(rseq);
+  assert(seq->num_key_parts == 1);
+  if (seq->range_count == 2) return 1;
+  return sel_arg_range_seq_next(rseq, range);
+}
+
 struct Adaptive_prefix_range {
   uint full_ranges;
   double cost_limit;
@@ -591,16 +600,15 @@ struct Adaptive_prefix_range {
 
 static ha_rows check_quick_select_impl(
     THD *thd, RANGE_OPT_PARAM *param, uint idx, bool index_only, SEL_ROOT *tree,
-    bool update_tbl_stats, enum_order order_direction, bool skip_records_in_range,
-    uint *mrr_flags, uint *bufsize, Cost_estimate *cost, bool *is_ror_scan,
-    bool *is_imerge_scan, Adaptive_prefix_range *adaptive) {
+    bool update_tbl_stats, enum_order order_direction,
+    bool skip_records_in_range, uint *mrr_flags, uint *bufsize,
+    Cost_estimate *cost, bool *is_ror_scan, bool *is_imerge_scan,
+    Adaptive_prefix_range *adaptive) {
   uchar min_key[MAX_KEY_LENGTH + MAX_FIELD_WIDTH];
   uchar max_key[MAX_KEY_LENGTH + MAX_FIELD_WIDTH];
 
   Sel_arg_range_sequence seq(param, is_ror_scan, min_key, max_key,
                              skip_records_in_range);
-  RANGE_SEQ_IF seq_if = {sel_arg_range_seq_init, sel_arg_range_seq_next,
-                         nullptr};
   handler *file = param->table->file;
   ha_rows rows = HA_POS_ERROR;
   uint keynr = param->real_keynr[idx];
@@ -627,15 +635,17 @@ static ha_rows check_quick_select_impl(
   if (order_direction != ORDER_NOT_RELEVANT) initial_mrr_flags |= HA_MRR_SORTED;
 
   const bool pk_is_clustered = file->primary_key_is_clustered();
-  if (index_only &&
-      (file->index_flags(keynr, 0, true) & HA_KEYREAD_ONLY) &&
+  if (index_only && (file->index_flags(keynr, 0, true) & HA_KEYREAD_ONLY) &&
       !(pk_is_clustered && keynr == param->table->s->primary_key))
     initial_mrr_flags |= HA_MRR_INDEX_ONLY;
 
   if (thd->lex->sql_command != SQLCOM_SELECT)
     initial_mrr_flags |= HA_MRR_SORTED;  // Assumed to give faster ins/upd/del
 
-  const auto estimate_ranges = [&](uint num_key_parts) {
+  const auto estimate_ranges = [&](uint num_key_parts,
+                                   decltype(RANGE_SEQ_IF::next) next =
+                                       sel_arg_range_seq_next) {
+    RANGE_SEQ_IF seq_if = {sel_arg_range_seq_init, next, nullptr};
     seq.num_key_parts = num_key_parts;
     seq.range_count = 0;
     seq.max_key_part = 0;
@@ -644,35 +654,41 @@ static ha_rows check_quick_select_impl(
     *is_ror_scan = !(file->index_flags(keynr, 0, true) & HA_KEY_SCAN_NOT_ROR);
     cost->reset();
     bool force_default_mrr = false;
-    return file->multi_range_read_info_const(keynr, &seq_if, &seq, 0, bufsize,
-                                            mrr_flags, &force_default_mrr,
-                                            cost);
+    return file->multi_range_read_info_const(
+        keynr, &seq_if, &seq, 0, bufsize, mrr_flags, &force_default_mrr, cost);
   };
 
   const uint dive_limit = thd->variables.eq_range_index_dive_limit;
   if (adaptive != nullptr) {
-    /*
-      InnoDB uses default MRR for its clustered primary key. Each full unique
-      equality range estimates one row, so compute exactly the same cost
-      with the pre-counted number of ranges instead of visiting every pair.
-    */
     const double full_ranges = adaptive->full_ranges;
-    Cost_estimate full_cost = file->read_cost(keynr, full_ranges, full_ranges);
-    full_cost.add_cpu(
-        param->table->cost_model()->row_evaluate_cost(full_ranges) + 0.01);
+    const double row_limit = full_ranges / 2;
 
-    param->use_index_statistics =
-        dive_limit != 0 && tree->elements >= dive_limit;
-    rows = estimate_ranges(1);
-    /*
-      Charge for all prefix rows visited, including those rejected by the
-      residual. Require a substantial gain over the full-key access path,
-      and leave dense prefixes on the existing path.
-    */
-    if (rows != HA_POS_ERROR && rows < full_ranges / 2 &&
-        cost->total_cost() < 0.8 * full_cost.total_cost() &&
-        cost->total_cost() < adaptive->cost_limit) {
-      adaptive->chosen = true;
+    // Eligibility guarantees index dives for the requested prefixes. If the
+    // first two already reach the row limit, the remaining nonnegative row
+    // estimates cannot make this candidate pass the density guard.
+    param->use_index_statistics = false;
+    // For two prefixes, the normal estimate already does just two dives.
+    const ha_rows sampled_rows =
+        tree->elements > 2
+            ? estimate_ranges(1, sel_arg_range_seq_next_prefix_preflight)
+            : 0;
+    if (sampled_rows != HA_POS_ERROR && sampled_rows < row_limit) {
+      rows = estimate_ranges(1);
+      if (rows != HA_POS_ERROR && rows < row_limit) {
+        /*
+          InnoDB uses default MRR for its clustered primary key. Each full
+          unique equality range estimates one row. Use the pre-counted ranges
+          to cost exact access without visiting every pair.
+        */
+        Cost_estimate full_cost =
+            file->read_cost(keynr, full_ranges, full_ranges);
+        full_cost.add_cpu(
+            param->table->cost_model()->row_evaluate_cost(full_ranges) + 0.01);
+
+        // The prefix cost includes rows rejected by the residual predicate.
+        adaptive->chosen = cost->total_cost() < 0.8 * full_cost.total_cost() &&
+                           cost->total_cost() < adaptive->cost_limit;
+      }
     }
   }
 
@@ -915,13 +931,17 @@ static bool has_adaptive_range_hints(const LEX &lex, const Query_block &block,
   Verify that shape, then count the product without visiting the pairs.
 */
 static uint count_adaptive_full_ranges(const THD *thd,
-                                       const RANGE_OPT_PARAM *param,
-                                       uint keynr, const SEL_ROOT *key,
-                                       Item *condition) {
+                                       const RANGE_OPT_PARAM *param, uint keynr,
+                                       const SEL_ROOT *key, Item *condition) {
   if (condition == nullptr || key == nullptr ||
       key->type != SEL_ROOT::Type::KEY_RANGE || key->elements < 2) {
     return 0;
   }
+  // Require dives on the requested prefixes. A table-wide average can
+  // underestimate hot prefixes even when the table is mostly sparse.
+  const uint dive_limit = thd->variables.eq_range_index_dive_limit;
+  if (dive_limit != 0 && key->elements >= dive_limit) return 0;
+
   const SEL_ARG *root = key->root;
   if (root == nullptr || root == null_element || root->part != 0) return 0;
 
@@ -941,8 +961,8 @@ static uint count_adaptive_full_ranges(const THD *thd,
   const Table_ref *table_ref = table->pos_in_table_list;
   if (query_block == nullptr || table_ref == nullptr ||
       thd->lex->sql_command != SQLCOM_SELECT ||
-      thd->lex->using_hypergraph_optimizer() || !thd->lex->safe_to_cache_query ||
-      query_block != thd->lex->query_block ||
+      thd->lex->using_hypergraph_optimizer() ||
+      !thd->lex->safe_to_cache_query || query_block != thd->lex->query_block ||
       !query_block->master_query_expression()->is_simple() ||
       query_block->leaf_table_count != 1 ||
       thd->tx_isolation == ISO_SERIALIZABLE ||
@@ -993,7 +1013,8 @@ static uint count_adaptive_full_ranges(const THD *thd,
 
   // Only a conjunction of two positive scalar IN predicates on the key parts.
   if (condition->type() != Item::COND_ITEM ||
-      down_cast<Item_cond *>(condition)->functype() != Item_func::COND_AND_FUNC) {
+      down_cast<Item_cond *>(condition)->functype() !=
+          Item_func::COND_AND_FUNC) {
     return 0;
   }
   const auto &conjuncts =
@@ -1002,7 +1023,8 @@ static uint count_adaptive_full_ranges(const THD *thd,
   uint parts_seen = 0;
   for (const Item &conjunct : conjuncts) {
     if (conjunct.type() != Item::FUNC_ITEM ||
-        down_cast<const Item_func &>(conjunct).functype() != Item_func::IN_FUNC) {
+        down_cast<const Item_func &>(conjunct).functype() !=
+            Item_func::IN_FUNC) {
       return 0;
     }
     const auto &in = down_cast<const Item_func_in &>(conjunct);
