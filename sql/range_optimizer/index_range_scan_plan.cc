@@ -26,6 +26,7 @@
 #include <assert.h>
 #include <string.h>
 #include <algorithm>
+#include <limits>
 #include <memory>
 
 #include "my_alloc.h"
@@ -33,9 +34,12 @@
 #include "my_inttypes.h"
 #include "my_sys.h"
 #include "mysql/strings/m_ctype.h"
+#include "sql/item_cmpfunc.h"
 #include "sql/join_optimizer/access_path.h"
 #include "sql/key.h"
 #include "sql/mem_root_array.h"
+#include "sql/mysqld.h"
+#include "sql/opt_costmodel.h"
 #include "sql/opt_hints.h"
 #include "sql/opt_trace.h"
 #include "sql/opt_trace_context.h"
@@ -160,6 +164,7 @@ class Sel_arg_range_sequence {
   /* Number of ranges in the last checked tree->key */
   uint range_count = 0;
   uint max_key_part;
+  uint num_key_parts = MAX_REF_PARTS;
 
   Sel_arg_range_sequence(RANGE_OPT_PARAM *param_arg, bool *is_ror_scan_arg,
                          uchar *min_key_arg, uchar *max_key_arg,
@@ -371,8 +376,9 @@ static uint sel_arg_range_seq_next(range_seq_t rseq, KEY_MULTI_RANGE *range) {
          range predicate on keypartX.
       3) the range predicate on the next keypart is usable
   */
-  while (key_tree->next_key_part &&                                    // 1)
-         key_tree->next_key_part->root != null_element &&              // 1)
+  while (key_tree->part + 1U < seq->num_key_parts &&
+         key_tree->next_key_part &&                                  // 1)
+         key_tree->next_key_part->root != null_element &&            // 1)
          key_tree->next_key_part->root->part == key_tree->part + 1 &&  // 2)
          key_tree->next_key_part->type == SEL_ROOT::Type::KEY_RANGE)   // 3)
   {
@@ -577,12 +583,17 @@ static uint sel_arg_range_seq_next(range_seq_t rseq, KEY_MULTI_RANGE *range) {
   return 0;
 }
 
-ha_rows check_quick_select(THD *thd, RANGE_OPT_PARAM *param, uint idx,
-                           bool index_only, SEL_ROOT *tree,
-                           bool update_tbl_stats, enum_order order_direction,
-                           bool skip_records_in_range, uint *mrr_flags,
-                           uint *bufsize, Cost_estimate *cost,
-                           bool *is_ror_scan, bool *is_imerge_scan) {
+struct Adaptive_prefix_range {
+  uint full_ranges;
+  double cost_limit;
+  bool chosen = false;
+};
+
+static ha_rows check_quick_select_impl(
+    THD *thd, RANGE_OPT_PARAM *param, uint idx, bool index_only, SEL_ROOT *tree,
+    bool update_tbl_stats, enum_order order_direction, bool skip_records_in_range,
+    uint *mrr_flags, uint *bufsize, Cost_estimate *cost, bool *is_ror_scan,
+    bool *is_imerge_scan, Adaptive_prefix_range *adaptive) {
   uchar min_key[MAX_KEY_LENGTH + MAX_FIELD_WIDTH];
   uchar max_key[MAX_KEY_LENGTH + MAX_FIELD_WIDTH];
 
@@ -591,7 +602,7 @@ ha_rows check_quick_select(THD *thd, RANGE_OPT_PARAM *param, uint idx,
   RANGE_SEQ_IF seq_if = {sel_arg_range_seq_init, sel_arg_range_seq_next,
                          nullptr};
   handler *file = param->table->file;
-  ha_rows rows;
+  ha_rows rows = HA_POS_ERROR;
   uint keynr = param->real_keynr[idx];
   DBUG_TRACE;
 
@@ -604,42 +615,74 @@ ha_rows check_quick_select(THD *thd, RANGE_OPT_PARAM *param, uint idx,
   seq.keyno = idx;
   seq.real_keyno = keynr;
   seq.start = tree->root;
-  seq.range_count = 0;
-  seq.max_key_part = 0;
 
-  /*
-    If there are more equality ranges than specified by the
-    eq_range_index_dive_limit variable we switches from using index
-    dives to use statistics.
-  */
-  uint range_count = 0;
-  param->use_index_statistics = eq_ranges_exceeds_limit(
-      tree, &range_count, thd->variables.eq_range_index_dive_limit);
   *is_imerge_scan = true;
-  *is_ror_scan = !(file->index_flags(keynr, 0, true) & HA_KEY_SCAN_NOT_ROR);
 
-  *mrr_flags = (order_direction == ORDER_DESC) ? HA_MRR_USE_DEFAULT_IMPL : 0;
-  *mrr_flags |= HA_MRR_NO_ASSOCIATION;
+  uint initial_mrr_flags =
+      (order_direction == ORDER_DESC) ? HA_MRR_USE_DEFAULT_IMPL : 0;
+  initial_mrr_flags |= HA_MRR_NO_ASSOCIATION;
   /*
     Pass HA_MRR_SORTED to see if MRR implementation can handle sorting.
   */
-  if (order_direction != ORDER_NOT_RELEVANT) *mrr_flags |= HA_MRR_SORTED;
+  if (order_direction != ORDER_NOT_RELEVANT) initial_mrr_flags |= HA_MRR_SORTED;
 
-  bool pk_is_clustered = file->primary_key_is_clustered();
+  const bool pk_is_clustered = file->primary_key_is_clustered();
   if (index_only &&
-      (file->index_flags(keynr, seq.max_key_part, true) & HA_KEYREAD_ONLY) &&
+      (file->index_flags(keynr, 0, true) & HA_KEYREAD_ONLY) &&
       !(pk_is_clustered && keynr == param->table->s->primary_key))
-    *mrr_flags |= HA_MRR_INDEX_ONLY;
+    initial_mrr_flags |= HA_MRR_INDEX_ONLY;
 
   if (thd->lex->sql_command != SQLCOM_SELECT)
-    *mrr_flags |= HA_MRR_SORTED;  // Assumed to give faster ins/upd/del
+    initial_mrr_flags |= HA_MRR_SORTED;  // Assumed to give faster ins/upd/del
 
-  *bufsize = thd->variables.read_rnd_buff_size;
-  // Sets is_ror_scan to false for some queries, e.g. multi-ranges
-  bool force_default_mrr = false;
-  rows = file->multi_range_read_info_const(keynr, &seq_if, (void *)&seq, 0,
-                                           bufsize, mrr_flags,
-                                           &force_default_mrr, cost);
+  const auto estimate_ranges = [&](uint num_key_parts) {
+    seq.num_key_parts = num_key_parts;
+    seq.range_count = 0;
+    seq.max_key_part = 0;
+    *mrr_flags = initial_mrr_flags;
+    *bufsize = thd->variables.read_rnd_buff_size;
+    *is_ror_scan = !(file->index_flags(keynr, 0, true) & HA_KEY_SCAN_NOT_ROR);
+    cost->reset();
+    bool force_default_mrr = false;
+    return file->multi_range_read_info_const(keynr, &seq_if, &seq, 0, bufsize,
+                                            mrr_flags, &force_default_mrr,
+                                            cost);
+  };
+
+  const uint dive_limit = thd->variables.eq_range_index_dive_limit;
+  if (adaptive != nullptr) {
+    /*
+      InnoDB uses default MRR for its clustered primary key. Each full unique
+      equality range estimates one row, so compute exactly the same cost
+      with the pre-counted number of ranges instead of visiting every pair.
+    */
+    const double full_ranges = adaptive->full_ranges;
+    Cost_estimate full_cost = file->read_cost(keynr, full_ranges, full_ranges);
+    full_cost.add_cpu(
+        param->table->cost_model()->row_evaluate_cost(full_ranges) + 0.01);
+
+    param->use_index_statistics =
+        dive_limit != 0 && tree->elements >= dive_limit;
+    rows = estimate_ranges(1);
+    /*
+      Charge for all prefix rows visited, including those rejected by the
+      residual. Require a substantial gain over the full-key access path,
+      and leave dense prefixes on the existing path.
+    */
+    if (rows != HA_POS_ERROR && rows < full_ranges / 2 &&
+        cost->total_cost() < 0.8 * full_cost.total_cost() &&
+        cost->total_cost() < adaptive->cost_limit) {
+      adaptive->chosen = true;
+    }
+  }
+
+  if (adaptive == nullptr || !adaptive->chosen) {
+    // Switch from index dives to statistics for sufficiently many equalities.
+    uint range_count = 0;
+    param->use_index_statistics =
+        eq_ranges_exceeds_limit(tree, &range_count, dive_limit);
+    rows = estimate_ranges(MAX_REF_PARTS);
+  }
   if (rows != HA_POS_ERROR) {
     param->table->quick_rows[keynr] = rows;
     if (update_tbl_stats) {
@@ -700,6 +743,18 @@ ha_rows check_quick_select(THD *thd, RANGE_OPT_PARAM *param, uint idx,
 
   DBUG_PRINT("exit", ("Records: %lu", (ulong)rows));
   return rows;
+}
+
+ha_rows check_quick_select(THD *thd, RANGE_OPT_PARAM *param, uint idx,
+                           bool index_only, SEL_ROOT *tree,
+                           bool update_tbl_stats, enum_order order_direction,
+                           bool skip_records_in_range, uint *mrr_flags,
+                           uint *bufsize, Cost_estimate *cost,
+                           bool *is_ror_scan, bool *is_imerge_scan) {
+  return check_quick_select_impl(thd, param, idx, index_only, tree,
+                                 update_tbl_stats, order_direction,
+                                 skip_records_in_range, mrr_flags, bufsize,
+                                 cost, is_ror_scan, is_imerge_scan, nullptr);
 }
 
 /*
@@ -831,17 +886,170 @@ void trace_basic_info_index_range_scan(THD *thd, const AccessPath *path,
   }
 }
 
+// Contextualization allocates global and query-block hint containers even for
+// statements without hints. Check their contents and resolved table hints.
+static bool has_adaptive_range_hints(const LEX &lex, const Query_block &block,
+                                     const Table_ref &table_ref) {
+  const Opt_hints_global *global = lex.opt_hints_global;
+  if ((global != nullptr &&
+       (global->max_exec_time != nullptr || global->sys_var_hint != nullptr)) ||
+      lex.switch_resource_group != nullptr ||
+      table_ref.opt_hints_table != nullptr) {
+    return true;
+  }
+
+  const Opt_hints_qb *qb = block.opt_hints_qb;
+  if (qb == nullptr) return false;
+  if (qb->get_name() != nullptr || qb->has_join_order_hints()) return true;
+  for (int type = 0; type < MAX_HINT_ENUM; ++type) {
+    if (qb->is_specified(static_cast<opt_hints_enum>(type))) return true;
+  }
+  return false;
+}
+
+/**
+  Return the number of full equality ranges for an eligible pair of independent
+  IN lists, or zero if the existing range selection should be used.
+
+  Range analysis shares the suffix tree between all leading equality nodes.
+  Verify that shape, then count the product without visiting the pairs.
+*/
+static uint count_adaptive_full_ranges(const THD *thd,
+                                       const RANGE_OPT_PARAM *param,
+                                       uint keynr, const SEL_ROOT *key,
+                                       Item *condition) {
+  if (condition == nullptr || key == nullptr ||
+      key->type != SEL_ROOT::Type::KEY_RANGE || key->elements < 2) {
+    return 0;
+  }
+  const SEL_ARG *root = key->root;
+  if (root == nullptr || root == null_element || root->part != 0) return 0;
+
+  // An eligible suffix is shared by every prefix, including the root.
+  const SEL_ROOT *suffix = root->next_key_part;
+  if (suffix == nullptr || suffix->type != SEL_ROOT::Type::KEY_RANGE ||
+      suffix->elements < 16 || suffix->root == nullptr ||
+      suffix->root == null_element || suffix->root->part != 1 ||
+      key->elements > std::numeric_limits<uint>::max() / suffix->elements) {
+    return 0;
+  }
+  const uint full_ranges = static_cast<uint>(key->elements * suffix->elements);
+  if (full_ranges < 1024) return 0;
+
+  const TABLE *table = param->table;
+  const Query_block *query_block = param->query_block;
+  const Table_ref *table_ref = table->pos_in_table_list;
+  if (query_block == nullptr || table_ref == nullptr ||
+      thd->lex->sql_command != SQLCOM_SELECT ||
+      thd->lex->using_hypergraph_optimizer() || !thd->lex->safe_to_cache_query ||
+      query_block != thd->lex->query_block ||
+      !query_block->master_query_expression()->is_simple() ||
+      query_block->leaf_table_count != 1 ||
+      thd->tx_isolation == ISO_SERIALIZABLE ||
+      thd->locked_tables_mode != LTM_NONE) {
+    return 0;
+  }
+
+  // A positive LIMIT cannot terminate the input of a single-group aggregate.
+  if (query_block->has_limit() &&
+      (!query_block->is_implicitly_grouped() ||
+       query_block->offset_limit != nullptr ||
+       query_block->select_limit->type() != Item::INT_ITEM ||
+       query_block->select_limit->val_int() <= 0)) {
+    return 0;
+  }
+  if (table_ref->index_hints != nullptr || !table_ref->is_base_table() ||
+      table_ref->referencing_view != nullptr ||
+      (table_ref->lock_descriptor().type != TL_READ_DEFAULT &&
+       table_ref->lock_descriptor().type != TL_READ) ||
+      table->s->db_type() != innodb_hton || table->part_info != nullptr ||
+      table->s->tmp_table != NO_TMP_TABLE || table->s->keys != 1 ||
+      keynr != table->s->primary_key || table->force_index ||
+      !table->file->primary_key_is_clustered()) {
+    return 0;
+  }
+
+  const KEY &primary_key = table->key_info[keynr];
+  if (primary_key.algorithm != HA_KEY_ALG_BTREE ||
+      primary_key.user_defined_key_parts != 2 ||
+      primary_key.actual_key_parts != 2 ||
+      (primary_key.has_records_per_key(0) &&
+       primary_key.records_per_key(0) >= 0.5 * suffix->elements)) {
+    return 0;
+  }
+  if (has_adaptive_range_hints(*thd->lex, *query_block, *table_ref)) return 0;
+
+  for (uint part = 0; part < 2; ++part) {
+    const KEY_PART_INFO &key_part = primary_key.key_part[part];
+    const Field *field = key_part.field;
+    if (field->is_nullable() || field->is_gcol() ||
+        key_part.length != field->key_length() ||
+        (key_part.key_part_flag & HA_REVERSE_SORT) ||
+        (field->type() != MYSQL_TYPE_LONG &&
+         field->type() != MYSQL_TYPE_LONGLONG)) {
+      return 0;
+    }
+  }
+
+  // Only a conjunction of two positive scalar IN predicates on the key parts.
+  if (condition->type() != Item::COND_ITEM ||
+      down_cast<Item_cond *>(condition)->functype() != Item_func::COND_AND_FUNC) {
+    return 0;
+  }
+  const auto &conjuncts =
+      *down_cast<Item_cond_and *>(condition)->argument_list();
+  if (conjuncts.elements != 2) return 0;
+  uint parts_seen = 0;
+  for (const Item &conjunct : conjuncts) {
+    if (conjunct.type() != Item::FUNC_ITEM ||
+        down_cast<const Item_func &>(conjunct).functype() != Item_func::IN_FUNC) {
+      return 0;
+    }
+    const auto &in = down_cast<const Item_func_in &>(conjunct);
+    const Item *predicand = in.arguments()[0];
+    if (in.negated || predicand->type() != Item::FIELD_ITEM) return 0;
+    const Field *field = down_cast<const Item_field *>(predicand)->field;
+    if (field == primary_key.key_part[0].field)
+      parts_seen |= 1;
+    else if (field == primary_key.key_part[1].field)
+      parts_seen |= 2;
+    else
+      return 0;
+    for (uint arg = 1; arg < in.argument_count(); ++arg) {
+      if (in.arguments()[arg]->type() != Item::INT_ITEM) return 0;
+    }
+  }
+  if (parts_seen != 3) return 0;
+
+  for (const SEL_ARG *prefix = root->first(); prefix != nullptr;
+       prefix = prefix->next) {
+    if (prefix->maybe_flag || !prefix->is_singlepoint() ||
+        prefix->next_key_part != suffix) {
+      return 0;
+    }
+  }
+  for (const SEL_ARG *part = suffix->root->first(); part != nullptr;
+       part = part->next) {
+    if (part->maybe_flag || !part->is_singlepoint() ||
+        part->next_key_part != nullptr) {
+      return 0;
+    }
+  }
+  return full_ranges;
+}
+
 AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
                                  SEL_TREE *tree, bool index_read_must_be_used,
                                  bool update_tbl_stats,
                                  enum_order order_direction,
                                  bool skip_records_in_range,
                                  const double cost_est, bool ror_only,
-                                 Key_map *needed_reg) {
+                                 Key_map *needed_reg, Item *condition) {
   uint idx, best_idx = 0;
   SEL_ROOT *key, *key_to_read = nullptr;
   ha_rows best_records = 0; /* protected by key_to_read */
   uint best_mrr_flags = 0, best_buf_size = 0;
+  uint best_num_key_parts = MAX_REF_PARTS;
   double read_cost = cost_est;
   DBUG_TRACE;
   Opt_trace_context *const trace = &thd->opt_trace;
@@ -879,10 +1087,16 @@ AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
       Opt_trace_object trace_idx(trace);
       trace_idx.add_utf8("index", param->table->key_info[keynr].name);
       bool is_ror_scan, is_imerge_scan;
-      found_records = check_quick_select(
+      Adaptive_prefix_range adaptive{
+          !skip_records_in_range && !force_index_merge && !ror_only
+              ? count_adaptive_full_ranges(thd, param, keynr, key, condition)
+              : 0,
+          read_cost};
+      found_records = check_quick_select_impl(
           thd, param, idx, read_index_only, key, update_tbl_stats,
           order_direction, skip_records_in_range, &mrr_flags, &buf_size, &cost,
-          &is_ror_scan, &is_imerge_scan);
+          &is_ror_scan, &is_imerge_scan,
+          adaptive.full_ranges != 0 ? &adaptive : nullptr);
       if (found_records != HA_POS_ERROR && ror_only && !is_ror_scan) {
         trace_idx.add("chosen", false).add_alnum("cause", "not_rowid_ordered");
         continue;
@@ -902,9 +1116,23 @@ AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
 
         String range_info;
         range_info.set_charset(system_charset_info);
-        append_range_all_keyparts(&trace_range, nullptr, &range_info, key,
-                                  key_part, false);
+        if (adaptive.chosen) {
+          for (const SEL_ARG *prefix = key->root->first(); prefix != nullptr;
+               prefix = prefix->next) {
+            append_range(&range_info, key_part, prefix->min_value,
+                         prefix->max_value, 0);
+            trace_range.add_utf8(range_info.ptr(), range_info.length());
+            range_info.length(0);
+          }
+        } else {
+          append_range_all_keyparts(&trace_range, nullptr, &range_info, key,
+                                    key_part, false);
+        }
         trace_range.end();  // NOTE: ends the tracing scope
+        if (adaptive.chosen) {
+          trace_idx.add("adaptive_prefix", true)
+              .add("full_key_ranges", adaptive.full_ranges);
+        }
 
         /// No cost calculation when index dive is skipped.
         if (skip_records_in_range)
@@ -949,6 +1177,7 @@ AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
         best_idx = idx;
         best_mrr_flags = mrr_flags;
         best_buf_size = buf_size;
+        best_num_key_parts = adaptive.chosen ? 1 : MAX_REF_PARTS;
         is_best_idx_imerge_scan = is_imerge_scan;
       } else {
         trace_idx.add("chosen", false);
@@ -975,10 +1204,12 @@ AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
   unsigned used_key_parts, num_exact_key_parts;
   if (get_ranges_from_tree(param->return_mem_root, param->table,
                            param->key[best_idx], param->real_keynr[best_idx],
-                           key_to_read, MAX_REF_PARTS, &used_key_parts,
+                           key_to_read, best_num_key_parts, &used_key_parts,
                            &num_exact_key_parts, &ranges)) {
     return nullptr;
   }
+  // The classic optimizer retains the condition, including the omitted suffix.
+  assert(best_num_key_parts != 1 || num_exact_key_parts == 1);
 
   KEY *used_key = &param->table->key_info[param->real_keynr[best_idx]];
 

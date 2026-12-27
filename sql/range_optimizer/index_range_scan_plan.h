@@ -66,6 +66,7 @@ bool get_ranges_from_tree(MEM_ROOT *return_mem_root, TABLE *table,
       ror_only                 true <=> consider only ROR scans.
       needed_reg               ptr to needed_reg argument
                                of test_quick_select().
+      condition                Optional residual for standalone range access.
 
   DESCRIPTION
     Find the best "range" table read plan for given SEL_TREE.
@@ -84,7 +85,8 @@ AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
                                  bool update_tbl_stats,
                                  enum_order interesting_order,
                                  bool skip_records_in_range, double cost_est,
-                                 bool ror_only, Key_map *needed_reg);
+                                 bool ror_only, Key_map *needed_reg,
+                                 Item *condition = nullptr);
 
 /*
   Calculate estimate of number records that will be retrieved by a range

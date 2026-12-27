@@ -1,0 +1,44 @@
+Sparse prefixes with duplicate input literals
+n	s
+128	20224
+adaptive_prefix
+1
+counted_distinct_pairs
+1
+Scalar aggregate with a positive row limit
+n	s
+128	20224
+adaptive_prefix
+1
+Dense prefixes
+n	s
+2048	446464
+adaptive_prefix
+0
+Small lists and correlated tuple values
+n	s
+4	24
+adaptive_prefix
+0
+n	s
+3	25
+adaptive_prefix
+0
+Locking reads and data modification
+adaptive_prefix
+0
+adaptive_prefix
+0
+adaptive_prefix
+0
+Explicit index hints and row limit
+n	s
+128	20224
+adaptive_prefix
+0
+n	s
+128	20224
+adaptive_prefix
+0
+adaptive_prefix
+0
